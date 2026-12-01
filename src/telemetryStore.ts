@@ -16,7 +16,6 @@ export interface DiscreteTelemetry {
   hpf_enabled: boolean;
   agc_enabled: boolean;
   aec_enabled: boolean;
-  aec_active: boolean;
   voice_gate_enabled: boolean;
   has_voice_profile: boolean;
   config_revision: number;
@@ -27,6 +26,11 @@ export interface DiscreteTelemetry {
   waiting_device_name: string | null;
   reconnect_count: number;
   last_error: string | null;
+  ai_dict_recording: boolean;
+  ai_dict_processing: boolean;
+  ai_dict_muted_virtual: boolean;
+  ai_replay_buffer_minutes: number;
+  ai_replay_processing: boolean;
 }
 
 const POLL_INTERVAL_MS = 50;
@@ -54,7 +58,6 @@ function toDiscrete(snap: AudioTelemetry): DiscreteTelemetry {
     hpf_enabled: snap.hpf_enabled,
     agc_enabled: snap.agc_enabled,
     aec_enabled: snap.aec_enabled,
-    aec_active: snap.aec_active,
     voice_gate_enabled: snap.voice_gate_enabled,
     has_voice_profile: snap.has_voice_profile,
     config_revision: snap.config_revision,
@@ -65,6 +68,11 @@ function toDiscrete(snap: AudioTelemetry): DiscreteTelemetry {
     waiting_device_name: snap.status.waiting_device_name,
     reconnect_count: snap.status.reconnect_count,
     last_error: snap.status.last_error,
+    ai_dict_recording: snap.ai_dict_recording,
+    ai_dict_processing: snap.ai_dict_processing,
+    ai_dict_muted_virtual: snap.ai_dict_muted_virtual,
+    ai_replay_buffer_minutes: snap.ai_replay_buffer_minutes,
+    ai_replay_processing: snap.ai_replay_processing,
   };
 }
 
@@ -82,7 +90,6 @@ function discreteEqual(
     a.hpf_enabled === b.hpf_enabled &&
     a.agc_enabled === b.agc_enabled &&
     a.aec_enabled === b.aec_enabled &&
-    a.aec_active === b.aec_active &&
     a.voice_gate_enabled === b.voice_gate_enabled &&
     a.has_voice_profile === b.has_voice_profile &&
     a.config_revision === b.config_revision &&
@@ -92,7 +99,12 @@ function discreteEqual(
     a.connection_state === b.connection_state &&
     a.waiting_device_name === b.waiting_device_name &&
     a.reconnect_count === b.reconnect_count &&
-    a.last_error === b.last_error
+    a.last_error === b.last_error &&
+    a.ai_dict_recording === b.ai_dict_recording &&
+    a.ai_dict_processing === b.ai_dict_processing &&
+    a.ai_dict_muted_virtual === b.ai_dict_muted_virtual &&
+    a.ai_replay_buffer_minutes === b.ai_replay_buffer_minutes &&
+    a.ai_replay_processing === b.ai_replay_processing
   );
 }
 

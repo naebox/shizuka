@@ -129,26 +129,183 @@ impl HighPassFilter {
     }
 }
 
-/// Hysteresis + Hold + Sample-Smoothed Voice Activity Detection (VAD) Noise Gate.
-/// Uses DeepFilterNet3's neural local SNR (`lsnr`) and pre-AGC post-DFN frame energy
-/// to silence residual keystrokes and room hiss completely between speech phrases
-/// without clipping word onsets or trailing syllables.
+const SUB_BLOCKS: usize = 8;
+const SUB_BLOCK_LEN: usize = DFN_HOP_SIZE / SUB_BLOCKS; // 60 samples = 1.25ms @ 48kHz
+
+/// Zero-allocation acoustic shape descriptors extracted from a 480-sample (10ms) frame.
+/// Separates sustained harmonic human speech from mechanical mouse clicks, scroll-wheel ticks,
+/// and PTFE mousepad skate friction.
+#[derive(Clone, Copy)]
+struct FrameAcousticFeatures {
+    rms_db: f32,
+    /// Ratio of peak 1.25ms sub-block energy to mean frame energy (`1.0..8.0`).
+    /// Mouse microswitches and scroll-wheel detents concentrate energy into 1-2 sub-blocks (`>= 3.9`).
+    sub_spike_ratio: f32,
+    /// First-difference high-frequency ratio `sum((x[n]-x[n-1])^2) / sum(x[n]^2)` at 48 kHz.
+    /// Voiced speech (100-1800 Hz): `0.002..0.14`; mouse clicks/wheel/pad friction: `0.22..1.80`.
+    hf_ratio: f32,
+}
+
+#[inline]
+fn analyze_frame_acoustics(samples_480: &[f32], prev_sample: &mut f32) -> FrameAcousticFeatures {
+    let mut sum_sq = 0.0_f32;
+    let mut diff_sq = 0.0_f32;
+    let mut max_sub_sq = 0.0_f32;
+    let mut prev = if prev_sample.is_finite() {
+        *prev_sample
+    } else {
+        0.0
+    };
+
+    for b in 0..SUB_BLOCKS {
+        let base = b * SUB_BLOCK_LEN;
+        let mut sub_sq = 0.0_f32;
+        for i in 0..SUB_BLOCK_LEN {
+            let s = samples_480[base + i];
+            let x = if s.is_finite() { s } else { 0.0 };
+            let dx = x - prev;
+            prev = x;
+            sub_sq += x * x;
+            diff_sq += dx * dx;
+        }
+        let sub_mean_sq = sub_sq / (SUB_BLOCK_LEN as f32);
+        if sub_mean_sq > max_sub_sq {
+            max_sub_sq = sub_mean_sq;
+        }
+        sum_sq += sub_sq;
+    }
+    *prev_sample = prev;
+
+    let mean_sq = sum_sq / (DFN_HOP_SIZE as f32);
+    let rms = mean_sq.sqrt();
+    let rms_db = if rms < 1e-6 {
+        -120.0
+    } else {
+        20.0 * rms.log10()
+    };
+    let sub_spike_ratio = if mean_sq > 1e-12 {
+        max_sub_sq / mean_sq
+    } else {
+        1.0
+    };
+    let hf_ratio = if sum_sq > 1e-12 {
+        diff_sq / sum_sq
+    } else {
+        0.0
+    };
+
+    FrameAcousticFeatures {
+        rms_db,
+        sub_spike_ratio,
+        hf_ratio,
+    }
+}
+
+/// Zero-allocation, zero-latency sub-millisecond mechanical click & scroll-wheel suppressor.
+/// Uses an exact complementary 1st-order split (`x[n] == lp[n] + hp[n]` at ~2 kHz) so normal
+/// speech passes through with bit-exact `0.0 dB` coloration (`hp_gain == 1.0`), while sharp
+/// 1-4ms high-frequency mechanical transients (mouse microswitches, scroll detents) are shaved
+/// down to the surrounding syllable envelope even during active speech.
+struct MechanicalDeclicker {
+    lp_state: f32,
+    hp_env_sq: f32,
+    cur_hp_gain: f32,
+}
+
+impl MechanicalDeclicker {
+    /// ~2000 Hz 1st-order split at 48 kHz (`1 - exp(-2*pi*2000/48000)`).
+    const ALPHA_LP: f32 = 0.2303;
+
+    fn new() -> Self {
+        Self {
+            lp_state: 0.0,
+            hp_env_sq: 1e-7,
+            cur_hp_gain: 1.0,
+        }
+    }
+
+    fn process_frame(&mut self, samples_480: &mut [f32]) {
+        let mut lp_sub = [0.0_f32; SUB_BLOCK_LEN];
+        let mut hp_sub = [0.0_f32; SUB_BLOCK_LEN];
+
+        for b in 0..SUB_BLOCKS {
+            let base = b * SUB_BLOCK_LEN;
+            let mut lp_sq = 0.0_f32;
+            let mut hp_sq = 0.0_f32;
+
+            for i in 0..SUB_BLOCK_LEN {
+                let raw = samples_480[base + i];
+                let x = if raw.is_finite() { raw } else { 0.0 };
+                self.lp_state += Self::ALPHA_LP * (x - self.lp_state);
+                if self.lp_state.abs() < 1e-20 {
+                    self.lp_state = 0.0;
+                }
+                let lp = self.lp_state;
+                let hp = x - lp;
+                lp_sub[i] = lp;
+                hp_sub[i] = hp;
+                lp_sq += lp * lp;
+                hp_sq += hp * hp;
+            }
+            lp_sq /= SUB_BLOCK_LEN as f32;
+            hp_sq /= SUB_BLOCK_LEN as f32;
+
+            let env_ref = self.hp_env_sq.max(1e-9);
+            let spike_over_env = hp_sq / env_ref;
+            // Mechanical clicks jump > 5.5x above the recent >2 kHz envelope within 1.25ms
+            // and carry substantial high-band energy relative to <2 kHz vocal formants.
+            let is_click_spike =
+                hp_sq > 1e-8 && spike_over_env > 5.5 && hp_sq > lp_sq * 0.35;
+
+            let target_gain = if is_click_spike {
+                let g = (1.5 * env_ref / hp_sq).sqrt().clamp(0.05, 1.0);
+                // Do not let rapid scroll-wheel detents inflate the background reference
+                self.hp_env_sq = 0.96 * self.hp_env_sq + 0.04 * (hp_sq * g * g);
+                g
+            } else {
+                let alpha = if hp_sq > self.hp_env_sq { 0.24 } else { 0.06 };
+                self.hp_env_sq = (self.hp_env_sq + alpha * (hp_sq - self.hp_env_sq)).max(1e-9);
+                1.0
+            };
+
+            if (self.cur_hp_gain - 1.0).abs() < 1e-4 && (target_gain - 1.0).abs() < 1e-4 {
+                self.cur_hp_gain = 1.0;
+                continue;
+            }
+
+            let step = (target_gain - self.cur_hp_gain) / (SUB_BLOCK_LEN as f32);
+            let mut g = self.cur_hp_gain;
+            for i in 0..SUB_BLOCK_LEN {
+                g += step;
+                samples_480[base + i] = lp_sub[i] + hp_sub[i] * g;
+            }
+            self.cur_hp_gain = target_gain;
+        }
+    }
+}
+
+/// Hysteresis + Onset-Confirmed + Voice-Discriminating VAD Noise Gate.
+/// Combines DeepFilterNet3's neural local SNR (`lsnr`) with sub-frame impulsiveness and spectral
+/// tilt checks so mouse clicks, scroll-wheel ratchets, and mousepad friction never pop the gate
+/// open during silence while keeping speech onsets and trailing syllables natural.
 struct VadGate {
     enabled: bool,
     open_thresh_db: f32,
     is_open: bool,
+    onset_streak: u8,
     hold_frames_left: usize,
     envelope_gain: f32,
 }
 
 impl VadGate {
-    const HOLD_FRAMES: usize = 18; // 180ms hangover hold after speech drops below close threshold
+    const HOLD_FRAMES: usize = 15; // 150ms hangover hold after confirmed voiced speech
 
     fn new(enabled: bool, open_thresh_db: f32) -> Self {
         Self {
             enabled,
             open_thresh_db: open_thresh_db.clamp(-18.0, 12.0),
             is_open: !enabled,
+            onset_streak: 0,
             hold_frames_left: 0,
             envelope_gain: if enabled { 0.0 } else { 1.0 },
         }
@@ -161,36 +318,73 @@ impl VadGate {
     }
 
     /// Evaluates speech presence on pre-AGC post-DFN audio.
-    /// Returns `(speech_active_now, gate_open_or_speaking)`:
-    /// - `speech_active_now`: strict instantaneous voice presence (used to gate AGC updates so
-    ///   AGC never pumps background noise during silence or hangover tails).
-    /// - `gate_open_or_speaking`: voice activity status including hysteresis + 180ms hangover hold.
-    fn evaluate(&mut self, lsnr_db: f32, pre_agc_rms_db: f32) -> (bool, bool) {
+    /// Returns `(speech_active_now, gate_open_or_speaking)`.
+    fn evaluate(&mut self, lsnr_db: f32, feat: FrameAcousticFeatures) -> (bool, bool) {
+        // Reject sharp 1-3ms mechanical impulses (mouse clicks, wheel ticks) and quiet high-frequency
+        // PTFE mousepad friction unless accompanied by unmistakable high-SNR sibilant speech.
+        let is_impulsive = feat.sub_spike_ratio >= 3.9;
+        let is_unvoiced_scrape = feat.hf_ratio >= 0.22
+            && (lsnr_db < self.open_thresh_db + 7.5 || feat.rms_db < -46.0);
+
         if !self.enabled {
             self.is_open = true;
-            let speech_now = lsnr_db >= self.open_thresh_db && pre_agc_rms_db >= -62.0;
+            self.onset_streak = 0;
+            let speech_now = !is_impulsive
+                && !is_unvoiced_scrape
+                && lsnr_db >= self.open_thresh_db
+                && feat.rms_db >= -58.0;
             return (speech_now, speech_now);
         }
 
-        let speech_active_now = if self.is_open {
-            // 3.5 dB hysteresis keeps trailing consonants & quiet sentence endings intact
-            lsnr_db >= (self.open_thresh_db - 3.5) && pre_agc_rms_db >= -78.0
-        } else {
-            (lsnr_db >= self.open_thresh_db && pre_agc_rms_db >= -72.0)
-                || (lsnr_db >= self.open_thresh_db + 4.5 && pre_agc_rms_db >= -76.0)
-        };
+        if self.is_open {
+            let speech_active_now = !is_impulsive
+                && !is_unvoiced_scrape
+                && lsnr_db >= (self.open_thresh_db - 3.5)
+                && feat.rms_db >= -62.0;
 
-        if speech_active_now {
-            self.is_open = true;
-            self.hold_frames_left = Self::HOLD_FRAMES;
-        } else if self.hold_frames_left > 0 {
-            self.hold_frames_left -= 1;
-            self.is_open = true;
+            if speech_active_now {
+                // Only refill hangover hold on voiced/formant-bearing frames so unvoiced friction
+                // or clicks right after speech cannot keep extending the hold timer indefinitely.
+                if feat.hf_ratio < 0.18 {
+                    self.hold_frames_left = Self::HOLD_FRAMES;
+                }
+                self.is_open = true;
+            } else if self.hold_frames_left > 0 {
+                self.hold_frames_left -= 1;
+                self.is_open = true;
+            } else {
+                self.is_open = false;
+                self.onset_streak = 0;
+            }
+
+            (speech_active_now, self.is_open)
         } else {
-            self.is_open = false;
+            let candidate_onset = !is_impulsive
+                && !is_unvoiced_scrape
+                && ((lsnr_db >= self.open_thresh_db && feat.rms_db >= -56.0)
+                    || (lsnr_db >= self.open_thresh_db + 5.5 && feat.rms_db >= -60.0));
+
+            if candidate_onset {
+                self.onset_streak = self.onset_streak.saturating_add(1);
+            } else {
+                self.onset_streak = 0;
+            }
+
+            // Require 2 consecutive 10ms frames (20ms) to filter out single-frame clicks/ticks,
+            // OR open immediately on frame 1 when strong voiced formants arrive cleanly.
+            let strong_voiced_onset = !is_impulsive
+                && feat.hf_ratio < 0.13
+                && lsnr_db >= (self.open_thresh_db + 8.0)
+                && feat.rms_db >= -48.0;
+
+            let open_now = self.onset_streak >= 2 || strong_voiced_onset;
+            if open_now {
+                self.is_open = true;
+                self.hold_frames_left = Self::HOLD_FRAMES;
+            }
+
+            (open_now, self.is_open)
         }
-
-        (speech_active_now, self.is_open)
     }
 
     /// Applies per-sample smooth gate envelope gain to `enh_480`.
@@ -318,6 +512,7 @@ impl VadAgc {
 /// unity (`0.0 dB`).
 struct PreDfnNormalizer {
     env_peak: f32,
+    voice_ref_peak: f32,
     cur_gain: f32,
     /// Ring buffer storing `(start_gain, end_gain)` applied to each input frame so the
     /// delayed output frame is restored with exact lookahead alignment.
@@ -338,6 +533,7 @@ impl PreDfnNormalizer {
     fn new(lookahead_frames: usize) -> Self {
         Self {
             env_peak: 0.02, // Gently prepared for quiet/distant mics; loud speech clamps immediately
+            voice_ref_peak: 0.02,
             cur_gain: Self::MIN_DRIVE,
             history: [(Self::MIN_DRIVE, Self::MIN_DRIVE); Self::HISTORY_CAP],
             write_pos: 0,
@@ -350,25 +546,45 @@ impl PreDfnNormalizer {
     fn drive_input(&mut self, in_480: &mut [f32]) -> (f32, f32) {
         let mut frame_peak = 0.0f32;
         let mut sum_sq = 0.0f32;
-        for &s in in_480.iter() {
-            let a = s.abs();
-            if a > frame_peak {
-                frame_peak = a;
+        let mut max_sub_sq = 0.0f32;
+        for b in 0..SUB_BLOCKS {
+            let base = b * SUB_BLOCK_LEN;
+            let mut sub_sq = 0.0f32;
+            for i in 0..SUB_BLOCK_LEN {
+                let s = in_480[base + i];
+                let a = s.abs();
+                if a > frame_peak {
+                    frame_peak = a;
+                }
+                let sq = s * s;
+                sub_sq += sq;
+                sum_sq += sq;
             }
-            sum_sq += s * s;
+            let sub_mean = sub_sq / (SUB_BLOCK_LEN as f32);
+            if sub_mean > max_sub_sq {
+                max_sub_sq = sub_mean;
+            }
         }
-        let frame_rms = (sum_sq / DFN_HOP_SIZE as f32).sqrt();
+        let mean_sq = sum_sq / (DFN_HOP_SIZE as f32);
+        let frame_rms = mean_sq.sqrt();
+        let is_impulsive = mean_sq > 1e-12 && (max_sub_sq / mean_sq) >= 4.0;
 
-        // Fast attack on louder speech + very slow release (~15s time constant) so drive stays
-        // rock-steady across pauses between words/sentences and NEVER compresses speech-to-noise
-        // contrast when speaking after a quiet pause.
-        if frame_peak > self.env_peak {
+        // Track sustained voice reference peak while ignoring sharp click spikes and room silence,
+        // preventing `env_peak` from decaying to 0 during silent periods and amplifying desk/mouse
+        // scrapes by +30 dB into DeepFilterNet3.
+        if !is_impulsive && frame_rms >= 0.0022 {
+            if frame_peak > self.voice_ref_peak {
+                self.voice_ref_peak = 0.40 * self.voice_ref_peak + 0.60 * frame_peak;
+            } else {
+                self.voice_ref_peak = 0.9994 * self.voice_ref_peak + 0.0006 * frame_peak;
+            }
+        }
+        let min_env_floor = (self.voice_ref_peak * 0.36).max(0.018);
+
+        if !is_impulsive && frame_peak > self.env_peak {
             self.env_peak = 0.50 * self.env_peak + 0.50 * frame_peak;
         } else {
-            self.env_peak = 0.9993 * self.env_peak + 0.0007 * frame_peak;
-            if self.env_peak < 1e-9 {
-                self.env_peak = 0.0;
-            }
+            self.env_peak = (0.9993 * self.env_peak + 0.0007 * frame_peak).max(min_env_floor);
         }
 
         let desired_from_peak = if self.env_peak > Self::SILENCE_PEAK {
@@ -446,6 +662,8 @@ pub struct NoiseProcessor {
     hpf: HighPassFilter,
     aec: AecProcessor,
     pre_norm: PreDfnNormalizer,
+    declicker: MechanicalDeclicker,
+    feat_prev_sample: f32,
     agc: VadAgc,
     nc_enabled: bool,
     wet_mix: f32,
@@ -517,6 +735,8 @@ impl NoiseProcessor {
             hpf: HighPassFilter::new(DFN_SAMPLE_RATE as f64, HPF_CUTOFF_HZ, hpf_enabled),
             aec: AecProcessor::new(aec_enabled),
             pre_norm: PreDfnNormalizer::new(lookahead),
+            declicker: MechanicalDeclicker::new(),
+            feat_prev_sample: 0.0,
             agc: VadAgc::new(agc_enabled),
             nc_enabled,
             wet_mix: if nc_enabled { 1.0 } else { 0.0 },
@@ -714,23 +934,18 @@ impl NoiseProcessor {
             }
         }
         PreDfnNormalizer::restore_output(enh_out_480, restore_gains);
+        // Shave sub-millisecond mechanical mouse microswitch & scroll-wheel click spikes
+        // before speaker/VAD/AGC evaluation (bit-exact passthrough on normal speech).
+        self.declicker.process_frame(enh_out_480);
         if let Some(pre_gate_buf) = pre_gate_enh_out_480 {
             pre_gate_buf.copy_from_slice(&enh_out_480[..DFN_HOP_SIZE]);
         }
 
-        let mut sum_sq = 0.0f32;
-        for &s in enh_out_480.iter() {
-            sum_sq += s * s;
-        }
-        let pre_agc_rms = (sum_sq / DFN_HOP_SIZE as f32).sqrt();
-        let pre_agc_rms_db = if pre_agc_rms < 1e-6 {
-            -120.0
-        } else {
-            20.0 * pre_agc_rms.log10()
-        };
+        let feat = analyze_frame_acoustics(enh_out_480, &mut self.feat_prev_sample);
+        let pre_agc_rms_db = feat.rms_db;
 
         // 4. Evaluate VAD BEFORE AGC so AGC gain never causes false gate openings
-        let (speech_active_now, vad_open) = self.vad_gate.evaluate(lsnr, pre_agc_rms_db);
+        let (speech_active_now, vad_open) = self.vad_gate.evaluate(lsnr, feat);
         let spk_open = !self.voice_gate_engaged || self.speaker_allowed;
 
         // 5. Apply VAD + Speaker-gated AGC (updates gain only during confirmed user speech)
@@ -1323,5 +1538,127 @@ mod tests {
             "Pre-gate tap must keep active audio so enrolled user re-entry can be detected (got {})",
             max_tap
         );
+    }
+
+    #[test]
+    fn test_mouse_clicks_wheel_and_scrape_suppressed_while_preserving_speech() {
+        let mut proc = NoiseProcessor::new(
+            ModelVariant::Standard,
+            65.0,
+            0.0,
+            -16.0,
+            true,
+            -5.0,
+            true,
+            false,
+            false,
+            true,
+            false,
+            0.0,
+        )
+        .expect("load Standard DFN3");
+
+        let mut raw = [0.0f32; DFN_HOP_SIZE];
+        let mut enh = [0.0f32; DFN_HOP_SIZE];
+        let mut out = [0.0f32; DFN_HOP_SIZE];
+
+        // 1. Establish realistic normal speech reference (-16 dBFS) then settle into silence
+        for f in 0..40 {
+            let mut voice = [0.0f32; DFN_HOP_SIZE];
+            for (i, s) in voice.iter_mut().enumerate() {
+                let t = (f * DFN_HOP_SIZE + i) as f32 / DFN_SAMPLE_RATE as f32;
+                let mut v = 0.0f32;
+                for h in 1..=14 {
+                    v += (2.0 * std::f32::consts::PI * (145.0 * h as f32) * t).sin() / (h as f32);
+                }
+                *s = v * 0.14;
+            }
+            let _ = proc.process_frame_48k(&voice, None, None, &mut raw, &mut enh, &mut out);
+        }
+        let silence = [0.0002_f32; DFN_HOP_SIZE];
+        for _ in 0..45 {
+            let _ = proc.process_frame_48k(&silence, None, None, &mut raw, &mut enh, &mut out);
+        }
+
+        // 2. Mechanical mouse microswitch clicks + 11 Hz scroll-wheel detents during non-speech:
+        //    each impulse is a sharp 1.5ms 3.4kHz + 7.1kHz burst + 90Hz desk thump.
+        let mut click_out_peak = 0.0f32;
+        for f in 0..60 {
+            let mut buf = [0.0f32; DFN_HOP_SIZE];
+            let has_tick = f % 9 == 0; // ~11 ticks/sec scroll wheel / repeated clicks
+            for (i, s) in buf.iter_mut().enumerate() {
+                if has_tick && (120..210).contains(&i) {
+                    let dt = (i - 120) as f32 / DFN_SAMPLE_RATE as f32;
+                    let env = (-dt * 1400.0).exp();
+                    let hf = (2.0 * std::f32::consts::PI * 3400.0 * dt).sin() * 0.6
+                        + (2.0 * std::f32::consts::PI * 7100.0 * dt).sin() * 0.4;
+                    let thump = (2.0 * std::f32::consts::PI * 90.0 * dt).sin() * 0.25;
+                    *s = (hf + thump) * env * 0.18;
+                } else {
+                    *s = 0.00015;
+                }
+            }
+            let res = proc.process_frame_48k(&buf, None, None, &mut raw, &mut enh, &mut out);
+            assert!(
+                !res.vad_speaking,
+                "Mouse click / scroll wheel tick at frame {} must NOT open VAD gate",
+                f
+            );
+            for &y in &out {
+                click_out_peak = click_out_peak.max(y.abs());
+            }
+        }
+        assert!(
+            click_out_peak < 1e-4,
+            "Expected complete gating of mouse clicks & scroll wheel, got peak {}",
+            click_out_peak
+        );
+
+        // 3. PTFE mousepad skate movement scrape (-48 dBFS high-frequency broadband friction):
+        let mut seed = 0x9E37_79B9_u32;
+        let mut prev_rnd = 0.0f32;
+        for f in 0..30 {
+            let mut scrape = [0.0f32; DFN_HOP_SIZE];
+            for s in scrape.iter_mut() {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let rnd = ((seed >> 8) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0;
+                // High-passed friction (> 2.5 kHz) mimicking mouse sliding on cloth/hard pad
+                let hp_fric = rnd - 0.85 * prev_rnd;
+                prev_rnd = rnd;
+                *s = hp_fric * 0.004;
+            }
+            let res = proc.process_frame_48k(&scrape, None, None, &mut raw, &mut enh, &mut out);
+            assert!(
+                !res.vad_speaking,
+                "Mouse movement friction at frame {} must NOT open VAD gate",
+                f
+            );
+        }
+
+        // 4. Genuine speech re-entry must still open briskly and pass clearly!
+        let mut speech_opened = false;
+        let mut speech_out_rms_sq = 0.0f64;
+        for f in 0..25 {
+            let mut voice = [0.0f32; DFN_HOP_SIZE];
+            for (i, s) in voice.iter_mut().enumerate() {
+                let t = (f * DFN_HOP_SIZE + i) as f32 / DFN_SAMPLE_RATE as f32;
+                let mut v = 0.0f32;
+                for h in 1..=14 {
+                    v += (2.0 * std::f32::consts::PI * (150.0 * h as f32) * t).sin() / (h as f32);
+                }
+                *s = v * 0.14;
+            }
+            let res = proc.process_frame_48k(&voice, None, None, &mut raw, &mut enh, &mut out);
+            if res.vad_speaking {
+                speech_opened = true;
+            }
+            if f >= 8 {
+                for &y in &out {
+                    speech_out_rms_sq += (y as f64) * (y as f64);
+                }
+            }
+        }
+        let speech_rms = (speech_out_rms_sq / (17 * DFN_HOP_SIZE) as f64).sqrt();
+        assert!(speech_opened && speech_rms > 0.03);
     }
 }

@@ -16,11 +16,108 @@ export interface DeviceListResponse {
 
 export type ModelVariant = "standard" | "low_latency";
 
-export type ShortcutAction = "toggle_nc" | "toggle_mute";
+export type ShortcutAction =
+  | "toggle_nc"
+  | "toggle_mute"
+  | "toggle_dictation"
+  | "cancel_dictation"
+  | "summarize_replay";
 
 export type LanguagePreference = "auto" | "ja" | "en";
 
 export type Locale = "ja" | "en";
+
+export type AiProvider = "gemini" | "openai" | "claude" | "custom_openai";
+
+export type DictationMode = "standard" | "polite" | "english" | "custom";
+
+export type SecretSlot = "gemini" | "openai" | "claude" | "custom" | "stt";
+
+export interface AiSettings {
+  enabled: boolean;
+  provider: AiProvider;
+  gemini_model: string;
+  openai_model: string;
+  claude_model: string;
+  custom_base_url: string;
+  custom_model: string;
+  custom_supports_audio_input: boolean;
+  stt_base_url: string;
+  stt_model: string;
+  dictation_mode: DictationMode;
+  auto_paste: boolean;
+  mute_virtual_during_dictation: boolean;
+  floating_card_enabled: boolean;
+  replay_buffer_minutes: number;
+  dictionary_terms: string;
+  custom_prompt: string;
+}
+
+export interface AiKeyStatus {
+  gemini: boolean;
+  openai: boolean;
+  claude: boolean;
+  custom: boolean;
+  stt: boolean;
+}
+
+export interface AiConnectionTestResult {
+  ok: boolean;
+  provider_label: string;
+  model_used: string;
+  latency_ms: number;
+  message: string;
+}
+
+export interface SoundRecommendedParams {
+  input_gain_db: number;
+  atten_lim_db: number;
+  hpf_enabled: boolean;
+  agc_enabled: boolean;
+  vad_gate_enabled: boolean;
+  vad_threshold_db: number;
+}
+
+export interface SoundDiagnosisResult {
+  summary: string;
+  observations: string[];
+  used_native_audio: boolean;
+  model_used: string;
+  already_optimal: boolean;
+  recommended: SoundRecommendedParams;
+}
+
+export interface DictationEntry {
+  id: number;
+  text: string;
+  mode: DictationMode;
+  model_used: string;
+  duration_sec: number;
+  created_epoch_ms: number;
+}
+
+export interface DictationStateSnapshot {
+  entries: DictationEntry[];
+  last_notice: string | null;
+  last_error: string | null;
+}
+
+export interface ReplaySummaryEntry {
+  id: number;
+  headline: string;
+  points: string[];
+  translation: string | null;
+  model_used: string;
+  duration_sec: number;
+  had_remote_audio: boolean;
+  created_epoch_ms: number;
+}
+
+export interface ReplayStateSnapshot {
+  entries: ReplaySummaryEntry[];
+  last_notice: string | null;
+  last_error: string | null;
+}
 
 export interface AppConfig {
   input_device: string | null;
@@ -46,8 +143,12 @@ export interface AppConfig {
   stream_active: boolean;
   shortcut_toggle_nc: string | null;
   shortcut_toggle_mute: string | null;
+  shortcut_toggle_dictation: string | null;
+  shortcut_cancel_dictation: string | null;
+  shortcut_summarize_replay: string | null;
   shortcut_sound_enabled: boolean;
   language: LanguagePreference;
+  ai: AiSettings;
 }
 
 export type ConnectionState =
@@ -104,6 +205,15 @@ export interface AudioTelemetry {
   drift_ppm: number;
   latency_ms: number;
   cpu_load_pct: number;
+  ai_diag_capturing: boolean;
+  ai_diag_progress_pct: number;
+  ai_dict_recording: boolean;
+  ai_dict_processing: boolean;
+  ai_dict_elapsed_ds: number;
+  ai_dict_muted_virtual: boolean;
+  ai_replay_buffer_minutes: number;
+  ai_replay_buffered_sec: number;
+  ai_replay_processing: boolean;
   status: EngineDeviceStatus;
 }
 

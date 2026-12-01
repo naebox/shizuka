@@ -1,3 +1,4 @@
+pub mod ai;
 pub mod audio;
 pub mod config;
 pub mod diagnostics;
@@ -6,10 +7,11 @@ pub mod installer;
 pub mod shortcuts;
 pub mod updater;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{
     image::Image,
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
@@ -19,10 +21,14 @@ use tauri::{
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt as AutostartManagerExt};
 use tauri_plugin_global_shortcut::ShortcutState;
 
+use ai::capture::{DICTATION_CANCELLED_TOKEN, SOUND_DIAG_CANCELLED_TOKEN};
+use ai::clipboard::AutoPasteOutcome;
+use ai::credentials::{AiKeyStatus, SecretSlot};
+use ai::providers::{AiConnectionTestResult, SoundDiagnosisResult};
 use audio::cue::{CueKind, CuePlayer};
 use audio::devices::{default_physical_input_name, list_audio_devices, DeviceListResponse};
 use audio::engine::{AudioEngineHandle, AudioTelemetry, DspParams};
-use config::{AppConfig, ConfigSaver, ModelVariant};
+use config::{AiSettings, AppConfig, ConfigSaver, DictationMode, ModelVariant};
 use i18n::{tr, tr_for, LanguagePreference, Locale};
 use installer::{install_virtual_audio_driver, InstallDriverResult};
 use shortcuts::{ShortcutAction, ShortcutRegistry};
@@ -32,9 +38,59 @@ use updater::{
 };
 
 const TRAY_ID: &str = "shizuka-tray";
+const FLOATING_SUMMARY_WIN_LABEL: &str = "floating-summary";
+const MAX_DICTATION_HISTORY: usize = 20;
+const MAX_REPLAY_HISTORY: usize = 10;
 
-fn tray_tooltip(locale: Locale, nc_enabled: bool, mic_muted: bool) -> &'static str {
-    if mic_muted {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DictationEntry {
+    pub id: u64,
+    pub text: String,
+    pub mode: DictationMode,
+    pub model_used: String,
+    pub duration_sec: f32,
+    pub created_epoch_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DictationStateSnapshot {
+    pub entries: Vec<DictationEntry>,
+    pub last_notice: Option<String>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplaySummaryEntry {
+    pub id: u64,
+    pub headline: String,
+    pub points: Vec<String>,
+    pub translation: Option<String>,
+    pub model_used: String,
+    pub duration_sec: f32,
+    pub had_remote_audio: bool,
+    pub created_epoch_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReplayStateSnapshot {
+    pub entries: Vec<ReplaySummaryEntry>,
+    pub last_notice: Option<String>,
+    pub last_error: Option<String>,
+}
+
+fn tray_tooltip(
+    locale: Locale,
+    nc_enabled: bool,
+    mic_muted: bool,
+    dict_recording: bool,
+) -> &'static str {
+    if dict_recording {
+        tr_for(
+            locale,
+            "Shizuka — AI 音声入力の録音中...",
+            "Shizuka — Recording AI Dictation...",
+        )
+    } else if mic_muted {
         tr_for(
             locale,
             "Shizuka — マイクミュート中",
@@ -55,11 +111,30 @@ fn tray_tooltip(locale: Locale, nc_enabled: bool, mic_muted: bool) -> &'static s
     }
 }
 
-fn tray_menu_labels(locale: Locale) -> (&'static str, &'static str, &'static str, &'static str) {
+fn tray_menu_labels(
+    locale: Locale,
+) -> (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+) {
     (
         tr_for(locale, "Shizuka を開く", "Open Shizuka"),
         tr_for(locale, "AI ノイズ除去", "AI Noise Cancellation"),
         tr_for(locale, "マイクミュート", "Mute Microphone"),
+        tr_for(
+            locale,
+            "AI 音声入力をキャンセル",
+            "Cancel AI Dictation",
+        ),
+        tr_for(
+            locale,
+            "直近の会話を要約・翻訳",
+            "Summarize Recent Audio",
+        ),
         tr_for(locale, "終了", "Quit"),
     )
 }
@@ -71,6 +146,8 @@ struct TrayUiHandles {
     show_item: MenuItem<tauri::Wry>,
     nc_item: CheckMenuItem<tauri::Wry>,
     mute_item: CheckMenuItem<tauri::Wry>,
+    cancel_dict_item: MenuItem<tauri::Wry>,
+    summarize_replay_item: MenuItem<tauri::Wry>,
     quit_item: MenuItem<tauri::Wry>,
 }
 
@@ -81,6 +158,10 @@ pub struct AppState {
     pub cue: CuePlayer,
     pub shortcuts: Mutex<ShortcutRegistry>,
     pub update_progress: Arc<Mutex<UpdateProgressSnapshot>>,
+    pub dictation_state: Arc<Mutex<DictationStateSnapshot>>,
+    pub next_dictation_id: AtomicU64,
+    pub replay_state: Arc<Mutex<ReplayStateSnapshot>>,
+    pub next_replay_id: AtomicU64,
     tray_handles: Mutex<Option<TrayUiHandles>>,
     start_minimized: bool,
     window_shown_once: AtomicBool,
@@ -89,14 +170,41 @@ pub struct AppState {
 
 fn update_tray_ui(app: &AppHandle, nc_enabled: bool, mic_muted: bool) {
     let st = app.state::<AppState>();
-    let tooltip = tray_tooltip(i18n::current_locale(), nc_enabled, mic_muted);
+    let dict_rec = st
+        .engine
+        .ai_capture
+        .shared
+        .dict_recording
+        .load(Ordering::Relaxed);
+    let replay_mins = st
+        .engine
+        .ai_capture
+        .shared
+        .replay_buffer_minutes
+        .load(Ordering::Relaxed);
+    let replay_proc = st
+        .engine
+        .ai_capture
+        .shared
+        .replay_processing
+        .load(Ordering::Relaxed);
+    let dict_muted_virt = st
+        .engine
+        .shared
+        .dictation_mute_virtual
+        .load(Ordering::Relaxed);
+    let tooltip = tray_tooltip(i18n::current_locale(), nc_enabled, mic_muted, dict_rec);
 
     if let Ok(guard) = st.tray_handles.lock() {
         if let Some(ref handles) = *guard {
             let _ = handles.nc_item.set_checked(nc_enabled);
             let _ = handles.mute_item.set_checked(mic_muted);
+            let _ = handles.cancel_dict_item.set_enabled(dict_rec);
+            let _ = handles
+                .summarize_replay_item
+                .set_enabled(replay_mins > 0 && !replay_proc);
             if let Some(tray) = app.tray_by_id(TRAY_ID) {
-                let img = if mic_muted {
+                let img = if mic_muted || dict_muted_virt {
                     handles.icon_mute.clone()
                 } else if nc_enabled {
                     handles.icon_on.clone()
@@ -117,12 +225,15 @@ fn update_tray_ui(app: &AppHandle, nc_enabled: bool, mic_muted: bool) {
 
 fn refresh_tray_locale(app: &AppHandle, locale: Locale) {
     let st = app.state::<AppState>();
-    let (show_lbl, nc_lbl, mute_lbl, quit_lbl) = tray_menu_labels(locale);
+    let (show_lbl, nc_lbl, mute_lbl, cancel_dict_lbl, summarize_lbl, quit_lbl) =
+        tray_menu_labels(locale);
     if let Ok(guard) = st.tray_handles.lock() {
         if let Some(ref handles) = *guard {
             let _ = handles.show_item.set_text(show_lbl);
             let _ = handles.nc_item.set_text(nc_lbl);
             let _ = handles.mute_item.set_text(mute_lbl);
+            let _ = handles.cancel_dict_item.set_text(cancel_dict_lbl);
+            let _ = handles.summarize_replay_item.set_text(summarize_lbl);
             let _ = handles.quit_item.set_text(quit_lbl);
         }
     }
@@ -445,6 +556,62 @@ fn set_model_variant(state: State<'_, AppState>, model_variant: ModelVariant) ->
 }
 
 #[tauri::command]
+fn reset_tuning_to_defaults(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AppConfig, String> {
+    let def_prof = config::MicProfile::default();
+    let def_variant = ModelVariant::Standard;
+    let def_voice_thresh = audio::speaker::DEFAULT_VOICE_GATE_THRESHOLD;
+
+    let prev_aec = state.engine.shared.aec_enabled.load(Ordering::Relaxed);
+    let prev_variant = state.engine.shared.snapshot().model_variant;
+
+    let (aec_ref_dev, updated_cfg) = {
+        let mut cfg = state
+            .config
+            .lock()
+            .map_err(|_| {
+                tr(
+                    "設定のロック取得に失敗しました",
+                    "Failed to acquire settings lock",
+                )
+                .to_string()
+            })?;
+        cfg.model_variant = def_variant;
+        cfg.apply_mic_profile(&def_prof);
+        cfg.voice_gate_enabled = false;
+        cfg.voice_gate_threshold = def_voice_thresh;
+        if let Some(mic_name) = resolve_active_mic_name(&state, &cfg) {
+            cfg.save_profile_for_mic(&mic_name);
+        }
+        (cfg.aec_reference_device.clone(), cfg.clone())
+    };
+
+    state.engine.set_params(DspParams {
+        atten_lim_db: def_prof.atten_lim_db,
+        post_filter_beta: def_prof.post_filter_beta,
+        input_gain_db: def_prof.input_gain_db,
+        min_db_thresh: def_prof.min_db_thresh,
+        vad_gate_enabled: def_prof.vad_gate_enabled,
+        vad_threshold_db: def_prof.vad_threshold_db,
+        hpf_enabled: def_prof.hpf_enabled,
+        agc_enabled: def_prof.agc_enabled,
+        aec_enabled: def_prof.aec_enabled,
+    });
+    if prev_aec != def_prof.aec_enabled {
+        state.engine.set_aec_config(def_prof.aec_enabled, aec_ref_dev);
+    }
+    if prev_variant != def_variant {
+        state.engine.set_model_variant(def_variant);
+    }
+    state.engine.speaker.set_gate_config(false, def_voice_thresh);
+    state.config_saver.flush_async(updated_cfg.clone());
+    let _ = app.emit("shizuka-state-changed", ());
+    Ok(updated_cfg)
+}
+
+#[tauri::command]
 fn select_devices(
     state: State<'_, AppState>,
     input_device: Option<String>,
@@ -551,6 +718,13 @@ fn set_stream_active(state: State<'_, AppState>, active: bool) -> Result<(), Str
             .engine
             .start_or_restart(in_dev, out_dev, mon_dev, false);
     } else {
+        state
+            .engine
+            .shared
+            .dictation_mute_virtual
+            .store(false, Ordering::Relaxed);
+        state.engine.ai_capture.cancel_dictation_capture();
+        state.engine.ai_capture.clear_replay_buffer();
         state.engine.stop();
     }
     Ok(())
@@ -622,6 +796,9 @@ fn set_shortcut(
         match action {
             ShortcutAction::ToggleNc => cfg.shortcut_toggle_nc = normalized,
             ShortcutAction::ToggleMute => cfg.shortcut_toggle_mute = normalized,
+            ShortcutAction::ToggleDictation => cfg.shortcut_toggle_dictation = normalized,
+            ShortcutAction::CancelDictation => cfg.shortcut_cancel_dictation = normalized,
+            ShortcutAction::SummarizeReplay => cfg.shortcut_summarize_replay = normalized,
         }
         cfg.clone()
     };
@@ -929,8 +1106,17 @@ fn get_diagnostics_text(app: AppHandle, state: State<'_, AppState>) -> String {
         telem.voice_gate_blocking
     ));
     out.push_str(&format!(
-        "Shortcuts: nc={:?}, mute={:?}, sound={}\n",
-        cfg.shortcut_toggle_nc, cfg.shortcut_toggle_mute, cfg.shortcut_sound_enabled
+        "Shortcuts: nc={:?}, mute={:?}, dictation={:?}, cancel_dictation={:?}, summarize_replay={:?}, sound={}\n",
+        cfg.shortcut_toggle_nc,
+        cfg.shortcut_toggle_mute,
+        cfg.shortcut_toggle_dictation,
+        cfg.shortcut_cancel_dictation,
+        cfg.shortcut_summarize_replay,
+        cfg.shortcut_sound_enabled
+    ));
+    out.push_str(&format!(
+        "AI Assist: enabled={}, provider={:?}, replay_buffer_min={}, floating_card={}\n",
+        cfg.ai.enabled, cfg.ai.provider, cfg.ai.replay_buffer_minutes, cfg.ai.floating_card_enabled
     ));
     out.push_str(&format!(
         "Metrics: cpu={:.1}%, latency={:.1} ms, drift={:+.1} ppm, clips={}, reconnects={}, in_drops={}, out_drops={}, underruns={}, dfn_errs={}, rs_errs={}\n",
@@ -973,6 +1159,858 @@ fn get_diagnostics_text(app: AppHandle, state: State<'_, AppState>) -> String {
         ));
     }
     out
+}
+
+#[tauri::command]
+fn get_ai_key_status() -> AiKeyStatus {
+    ai::credentials::get_key_status()
+}
+
+#[tauri::command]
+fn set_ai_secret(slot: SecretSlot, value: Option<String>) -> Result<AiKeyStatus, String> {
+    ai::credentials::set_secret(slot, value.as_deref()).map_err(|e| format!("{:#}", e))?;
+    Ok(ai::credentials::get_key_status())
+}
+
+#[tauri::command]
+fn update_ai_settings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mut settings: AiSettings,
+) -> Result<AppConfig, String> {
+    ai::providers::normalize_ai_models(&mut settings);
+    settings.replay_buffer_minutes =
+        ai::capture::normalize_replay_minutes(settings.replay_buffer_minutes);
+    let ai_enabled = settings.enabled;
+    let solo_mute = settings.mute_virtual_during_dictation;
+    let replay_mins = if ai_enabled {
+        settings.replay_buffer_minutes
+    } else {
+        0
+    };
+    let floating_enabled = ai_enabled && settings.floating_card_enabled;
+    let mut cfg = state
+        .config
+        .lock()
+        .map_err(|_| tr("設定ロック取得失敗", "Failed to acquire config lock").to_string())?;
+    cfg.ai = settings;
+    let aec_ref_dev = cfg.aec_reference_device.clone();
+    let snapshot = cfg.clone();
+    drop(cfg);
+
+    state
+        .engine
+        .ai_capture
+        .set_replay_buffer_minutes(replay_mins);
+    state
+        .engine
+        .set_replay_loopback(replay_mins > 0, aec_ref_dev);
+
+    if !floating_enabled {
+        if let Some(win) = app.get_webview_window(FLOATING_SUMMARY_WIN_LABEL) {
+            let _ = win.hide();
+        }
+    }
+
+    if !ai_enabled {
+        cancel_ai_dictation_flow(&app, false);
+    } else if state
+        .engine
+        .ai_capture
+        .shared
+        .dict_recording
+        .load(Ordering::Relaxed)
+    {
+        state
+            .engine
+            .shared
+            .dictation_mute_virtual
+            .store(solo_mute, Ordering::Relaxed);
+    }
+
+    let nc = state.engine.shared.nc_enabled.load(Ordering::Relaxed);
+    let mute = state.engine.shared.mic_muted.load(Ordering::Relaxed);
+    update_tray_ui(&app, nc, mute);
+
+    state
+        .engine
+        .shared
+        .config_revision
+        .fetch_add(1, Ordering::Relaxed);
+    state.config_saver.flush_async(snapshot.clone());
+    Ok(snapshot)
+}
+
+#[tauri::command]
+fn set_ai_dictation_mode(
+    state: State<'_, AppState>,
+    mode: DictationMode,
+) -> Result<AppConfig, String> {
+    let mut cfg = state
+        .config
+        .lock()
+        .map_err(|_| tr("設定ロック取得失敗", "Failed to acquire config lock").to_string())?;
+    cfg.ai.dictation_mode = mode;
+    let snapshot = cfg.clone();
+    drop(cfg);
+    state
+        .engine
+        .shared
+        .config_revision
+        .fetch_add(1, Ordering::Relaxed);
+    state.config_saver.flush_async(snapshot.clone());
+    Ok(snapshot)
+}
+
+#[tauri::command]
+async fn test_ai_connection(state: State<'_, AppState>) -> Result<AiConnectionTestResult, String> {
+    let ai_cfg = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| tr("設定ロック取得失敗", "Failed to acquire config lock").to_string())?;
+        cfg.ai.clone()
+    };
+    let locale = i18n::current_locale();
+    ai::providers::test_connection(&ai_cfg, locale)
+        .await
+        .map_err(|e| format!("{:#}", e))
+}
+
+#[tauri::command]
+async fn run_ai_sound_diagnosis(
+    state: State<'_, AppState>,
+) -> Result<SoundDiagnosisResult, String> {
+    if !state.engine.shared.stream_running.load(Ordering::Relaxed) {
+        return Err(tr(
+            "マイク入力が稼働していません。マイクを接続してから再度お試しください。",
+            "Microphone stream is not running. Connect a microphone and try again.",
+        )
+        .to_string());
+    }
+
+    let (ai_cfg, cur_profile) = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| tr("設定ロック取得失敗", "Failed to acquire config lock").to_string())?;
+        (cfg.ai.clone(), cfg.to_mic_profile())
+    };
+    let locale = i18n::current_locale();
+
+    let rx = state
+        .engine
+        .ai_capture
+        .start_sound_diagnosis_capture(500, cur_profile);
+    let captured = tauri::async_runtime::spawn_blocking(move || {
+        rx.recv_timeout(Duration::from_secs(12)).map_err(|_| {
+            tr(
+                "5秒録音がタイムアウトしました",
+                "5-second audio capture timed out",
+            )
+            .to_string()
+        })?
+    })
+    .await
+    .map_err(|e| format!("Capture task failed: {}", e))??;
+
+    ai::providers::diagnose_sound(
+        &ai_cfg,
+        &captured.raw_16k,
+        &captured.enh_16k,
+        &captured.telemetry,
+        locale,
+    )
+    .await
+    .map_err(|e| {
+        let msg = format!("{:#}", e);
+        if msg.contains(SOUND_DIAG_CANCELLED_TOKEN) {
+            SOUND_DIAG_CANCELLED_TOKEN.to_string()
+        } else {
+            msg
+        }
+    })
+}
+
+#[tauri::command]
+fn cancel_ai_sound_diagnosis(state: State<'_, AppState>) {
+    state.engine.ai_capture.cancel_sound_diagnosis_capture();
+}
+
+fn toggle_ai_dictation_flow(app: &AppHandle) -> Result<(), String> {
+    let st = app.state::<AppState>();
+    let is_recording = st
+        .engine
+        .ai_capture
+        .shared
+        .dict_recording
+        .load(Ordering::Relaxed);
+
+    if is_recording {
+        // Restore outgoing virtual microphone immediately when dictation recording stops
+        st.engine
+            .shared
+            .dictation_mute_virtual
+            .store(false, Ordering::Relaxed);
+
+        if st
+            .engine
+            .ai_capture
+            .shared
+            .dict_processing
+            .swap(true, Ordering::AcqRel)
+        {
+            return Ok(());
+        }
+
+        let (ai_cfg, sound_enabled, mon_dev) = {
+            let cfg = st
+                .config
+                .lock()
+                .map_err(|_| tr("設定ロック取得失敗", "Failed to acquire config lock").to_string())?;
+            (
+                cfg.ai.clone(),
+                cfg.shortcut_sound_enabled,
+                cfg.monitor_device.clone(),
+            )
+        };
+
+        let rx = st.engine.ai_capture.finish_dictation_capture();
+        let nc = st.engine.shared.nc_enabled.load(Ordering::Relaxed);
+        let mute = st.engine.shared.mic_muted.load(Ordering::Relaxed);
+        update_tray_ui(app, nc, mute);
+        let _ = app.emit("shizuka-state-changed", ());
+        let _ = app.emit("shizuka-dictation-updated", ());
+
+        let app_bg = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let locale = i18n::current_locale();
+            let clip_res = tauri::async_runtime::spawn_blocking(move || {
+                rx.recv_timeout(Duration::from_secs(4)).map_err(|_| {
+                    tr(
+                        "録音データの取得がタイムアウトしました",
+                        "Timed out retrieving recorded audio",
+                    )
+                    .to_string()
+                })?
+            })
+            .await
+            .map_err(|e| format!("Dictation capture join error: {}", e))
+            .and_then(|r| r);
+
+            match clip_res {
+                Err(msg) => {
+                    if msg != DICTATION_CANCELLED_TOKEN {
+                        let st_bg = app_bg.state::<AppState>();
+                        if let Ok(mut ds) = st_bg.dictation_state.lock() {
+                            ds.last_error = Some(msg);
+                            ds.last_notice = None;
+                        }
+                        if sound_enabled {
+                            st_bg.cue.play(CueKind::DictationCancel, mon_dev);
+                        }
+                    }
+                }
+                Ok(clip) if clip.is_silent => {
+                    let st_bg = app_bg.state::<AppState>();
+                    if let Ok(mut ds) = st_bg.dictation_state.lock() {
+                        ds.last_error = None;
+                        ds.last_notice = Some(
+                            tr(
+                                "音声が検出されなかったためスキップしました",
+                                "No speech detected — skipped",
+                            )
+                            .to_string(),
+                        );
+                    }
+                    if sound_enabled {
+                        st_bg.cue.play(CueKind::DictationCancel, mon_dev);
+                    }
+                }
+                Ok(clip) => {
+                    match ai::providers::transcribe_and_format(&ai_cfg, &clip.enh_16k, locale).await
+                    {
+                        Err(err) => {
+                            let st_bg = app_bg.state::<AppState>();
+                            if let Ok(mut ds) = st_bg.dictation_state.lock() {
+                                ds.last_error = Some(format!("{:#}", err));
+                                ds.last_notice = None;
+                            }
+                            if sound_enabled {
+                                st_bg.cue.play(CueKind::DictationCancel, mon_dev);
+                            }
+                        }
+                        Ok((formatted, model_used)) if formatted.trim().is_empty() => {
+                            let _ = model_used;
+                            let st_bg = app_bg.state::<AppState>();
+                            if let Ok(mut ds) = st_bg.dictation_state.lock() {
+                                ds.last_error = None;
+                                ds.last_notice = Some(
+                                    tr(
+                                        "音声が検出されなかったためスキップしました",
+                                        "No speech detected — skipped",
+                                    )
+                                    .to_string(),
+                                );
+                            }
+                            if sound_enabled {
+                                st_bg.cue.play(CueKind::DictationCancel, mon_dev);
+                            }
+                        }
+                        Ok((formatted, model_used)) => {
+                            let clip_ok = ai::clipboard::copy_text_to_clipboard(&formatted);
+                            let main_focused = app_bg
+                                .get_webview_window("main")
+                                .and_then(|w| w.is_focused().ok())
+                                .unwrap_or(false);
+
+                            let mut notice = match &clip_ok {
+                                Ok(()) => tr(
+                                    "クリップボードにコピーしました",
+                                    "Copied to clipboard",
+                                )
+                                .to_string(),
+                                Err(_) => String::new(),
+                            };
+
+                            if clip_ok.is_ok() && ai_cfg.auto_paste && !main_focused {
+                                let paste_res = tauri::async_runtime::spawn_blocking(
+                                    ai::clipboard::simulate_auto_paste,
+                                )
+                                .await
+                                .unwrap_or(AutoPasteOutcome::Failed(
+                                    "auto-paste join failed".into(),
+                                ));
+                                match paste_res {
+                                    AutoPasteOutcome::Pasted => {
+                                        notice = tr(
+                                            "カーソル位置へ自動ペーストしました（クリップボードにも保存済み）",
+                                            "Auto-pasted at cursor (also saved to clipboard)",
+                                        )
+                                        .to_string();
+                                    }
+                                    AutoPasteOutcome::AccessibilityPermissionNeeded => {
+                                        notice = tr(
+                                            "クリップボードにコピーしました（自動ペーストには macOS「アクセシビリティ」権限が必要です）",
+                                            "Copied to clipboard (enable macOS Accessibility permission for auto-paste)",
+                                        )
+                                        .to_string();
+                                    }
+                                    AutoPasteOutcome::Failed(reason) => {
+                                        diagnostics::warn(format!(
+                                            "Auto-paste skipped, text remains on clipboard: {}",
+                                            reason
+                                        ));
+                                    }
+                                }
+                            }
+
+                            let now_ms = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_millis() as u64)
+                                .unwrap_or(0);
+                            let st_bg = app_bg.state::<AppState>();
+                            let entry_id =
+                                st_bg.next_dictation_id.fetch_add(1, Ordering::Relaxed);
+                            if let Ok(mut ds) = st_bg.dictation_state.lock() {
+                                ds.entries.insert(
+                                    0,
+                                    DictationEntry {
+                                        id: entry_id,
+                                        text: formatted,
+                                        mode: ai_cfg.dictation_mode,
+                                        model_used,
+                                        duration_sec: clip.duration_sec,
+                                        created_epoch_ms: now_ms,
+                                    },
+                                );
+                                ds.entries.truncate(MAX_DICTATION_HISTORY);
+                                ds.last_error = clip_ok.err().map(|e| format!("{:#}", e));
+                                ds.last_notice = if notice.is_empty() {
+                                    None
+                                } else {
+                                    Some(notice)
+                                };
+                            }
+                            if sound_enabled {
+                                st_bg.cue.play(CueKind::DictationDone, mon_dev);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let st_done = app_bg.state::<AppState>();
+            st_done
+                .engine
+                .ai_capture
+                .shared
+                .dict_processing
+                .store(false, Ordering::Relaxed);
+            let _ = app_bg.emit("shizuka-dictation-updated", ());
+        });
+
+        Ok(())
+    } else {
+        if st
+            .engine
+            .ai_capture
+            .shared
+            .dict_processing
+            .load(Ordering::Relaxed)
+        {
+            return Err(tr(
+                "前回の音声を変換中です。完了してからお試しください。",
+                "Previous dictation is still being transcribed. Please wait.",
+            )
+            .to_string());
+        }
+
+        let (ai_enabled, solo_mute, sound_enabled, mon_dev) = {
+            let cfg = st
+                .config
+                .lock()
+                .map_err(|_| tr("設定ロック取得失敗", "Failed to acquire config lock").to_string())?;
+            (
+                cfg.ai.enabled,
+                cfg.ai.mute_virtual_during_dictation,
+                cfg.shortcut_sound_enabled,
+                cfg.monitor_device.clone(),
+            )
+        };
+
+        if !ai_enabled {
+            return Err(tr(
+                "AI アシストが無効です。設定画面で AI アシストを有効にしてください。",
+                "AI Assist is disabled. Enable AI Assist in Settings first.",
+            )
+            .to_string());
+        }
+        if !st.engine.shared.stream_running.load(Ordering::Relaxed) {
+            return Err(tr(
+                "マイク入力が稼働していません。マイクを接続してからお試しください。",
+                "Microphone stream is not running. Connect a microphone first.",
+            )
+            .to_string());
+        }
+
+        if let Ok(mut ds) = st.dictation_state.lock() {
+            ds.last_error = None;
+            ds.last_notice = None;
+        }
+
+        st.engine
+            .shared
+            .dictation_mute_virtual
+            .store(solo_mute, Ordering::Relaxed);
+        st.engine.ai_capture.start_dictation_capture();
+
+        let nc = st.engine.shared.nc_enabled.load(Ordering::Relaxed);
+        let mute = st.engine.shared.mic_muted.load(Ordering::Relaxed);
+        update_tray_ui(app, nc, mute);
+        let _ = app.emit("shizuka-state-changed", ());
+        let _ = app.emit("shizuka-dictation-updated", ());
+
+        if sound_enabled {
+            st.cue.play(CueKind::DictationStart, mon_dev);
+        }
+        Ok(())
+    }
+}
+
+fn cancel_ai_dictation_flow(app: &AppHandle, play_cue: bool) {
+    let st = app.state::<AppState>();
+    st.engine
+        .shared
+        .dictation_mute_virtual
+        .store(false, Ordering::Relaxed);
+    let was_recording = st
+        .engine
+        .ai_capture
+        .shared
+        .dict_recording
+        .swap(false, Ordering::AcqRel);
+    st.engine.ai_capture.cancel_dictation_capture();
+
+    let (sound_enabled, mon_dev) = if let Ok(cfg) = st.config.lock() {
+        (cfg.shortcut_sound_enabled, cfg.monitor_device.clone())
+    } else {
+        (false, None)
+    };
+
+    let nc = st.engine.shared.nc_enabled.load(Ordering::Relaxed);
+    let mute = st.engine.shared.mic_muted.load(Ordering::Relaxed);
+    update_tray_ui(app, nc, mute);
+    let _ = app.emit("shizuka-state-changed", ());
+    let _ = app.emit("shizuka-dictation-updated", ());
+
+    if was_recording && play_cue && sound_enabled {
+        st.cue.play(CueKind::DictationCancel, mon_dev);
+    }
+}
+
+#[tauri::command]
+fn toggle_ai_dictation(app: AppHandle) -> Result<(), String> {
+    toggle_ai_dictation_flow(&app)
+}
+
+#[tauri::command]
+fn cancel_ai_dictation(app: AppHandle) {
+    cancel_ai_dictation_flow(&app, true);
+}
+
+#[tauri::command]
+fn get_ai_dictation_state(state: State<'_, AppState>) -> DictationStateSnapshot {
+    state
+        .dictation_state
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn clear_ai_dictation_history(app: AppHandle, state: State<'_, AppState>) {
+    if let Ok(mut ds) = state.dictation_state.lock() {
+        ds.entries.clear();
+        ds.last_error = None;
+        ds.last_notice = None;
+    }
+    let _ = app.emit("shizuka-dictation-updated", ());
+}
+
+#[tauri::command]
+fn set_ai_replay_buffer_minutes(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    minutes: u8,
+) -> Result<AppConfig, String> {
+    let clean = ai::capture::normalize_replay_minutes(minutes);
+    let (ai_enabled, aec_ref_dev, snapshot) = {
+        let mut cfg = state
+            .config
+            .lock()
+            .map_err(|_| tr("設定ロック取得失敗", "Failed to acquire config lock").to_string())?;
+        cfg.ai.replay_buffer_minutes = clean;
+        (
+            cfg.ai.enabled,
+            cfg.aec_reference_device.clone(),
+            cfg.clone(),
+        )
+    };
+    let effective_mins = if ai_enabled { clean } else { 0 };
+    state
+        .engine
+        .ai_capture
+        .set_replay_buffer_minutes(effective_mins);
+    state
+        .engine
+        .set_replay_loopback(effective_mins > 0, aec_ref_dev);
+    state
+        .engine
+        .shared
+        .config_revision
+        .fetch_add(1, Ordering::Relaxed);
+    state.config_saver.flush_async(snapshot.clone());
+
+    let nc = state.engine.shared.nc_enabled.load(Ordering::Relaxed);
+    let mute = state.engine.shared.mic_muted.load(Ordering::Relaxed);
+    update_tray_ui(&app, nc, mute);
+    let _ = app.emit("shizuka-state-changed", ());
+    Ok(snapshot)
+}
+
+fn position_floating_summary_window(win: &tauri::WebviewWindow) {
+    let Ok(Some(mon)) = win.primary_monitor().or_else(|_| win.current_monitor()) else {
+        return;
+    };
+    let scale = mon.scale_factor().max(1.0);
+    let area = mon.work_area();
+    let w_px = (344.0 * scale).round() as i32;
+    let h_px = (252.0 * scale).round() as i32;
+    let margin = (16.0 * scale).round() as i32;
+
+    let x = (area.position.x + area.size.width as i32 - w_px - margin).max(area.position.x + 8);
+    let y = if cfg!(target_os = "macos") {
+        area.position.y + margin
+    } else {
+        (area.position.y + area.size.height as i32 - h_px - margin).max(area.position.y + 8)
+    };
+    let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
+}
+
+fn show_floating_summary_window(app: &AppHandle) {
+    if let Some(existing) = app.get_webview_window(FLOATING_SUMMARY_WIN_LABEL) {
+        if !existing.is_visible().unwrap_or(false) {
+            position_floating_summary_window(&existing);
+        }
+        let _ = existing.show();
+        return;
+    }
+
+    let builder = WebviewWindowBuilder::new(
+        app,
+        FLOATING_SUMMARY_WIN_LABEL,
+        tauri::WebviewUrl::App("index.html?window=floating-summary".into()),
+    )
+    .title("Shizuka — Summary")
+    .inner_size(344.0, 252.0)
+    .resizable(false)
+    .maximizable(false)
+    .minimizable(false)
+    .decorations(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .focused(false)
+    .visible(false);
+
+    match builder.build() {
+        Ok(win) => {
+            position_floating_summary_window(&win);
+            let _ = win.show();
+        }
+        Err(e) => {
+            diagnostics::warn(format!("Failed to create floating summary window: {}", e));
+        }
+    }
+}
+
+fn summarize_ai_replay_flow(app: &AppHandle) -> Result<(), String> {
+    let st = app.state::<AppState>();
+    let (ai_cfg, sound_enabled, mon_dev) = {
+        let cfg = st
+            .config
+            .lock()
+            .map_err(|_| tr("設定ロック取得失敗", "Failed to acquire config lock").to_string())?;
+        (
+            cfg.ai.clone(),
+            cfg.shortcut_sound_enabled,
+            cfg.monitor_device.clone(),
+        )
+    };
+
+    if !ai_cfg.enabled {
+        return Err(tr(
+            "AI アシストが無効です。設定画面で AI アシストを有効にしてください。",
+            "AI Assist is disabled. Enable AI Assist in Settings first.",
+        )
+        .to_string());
+    }
+    if ai_cfg.replay_buffer_minutes == 0 {
+        return Err(tr(
+            "聞き逃しバッファがオフです。「直近 1 分」または「直近 3 分」を有効にしてからご利用ください。",
+            "Replay buffer is off. Enable 1 min or 3 min buffering first.",
+        )
+        .to_string());
+    }
+    if !st.engine.shared.stream_running.load(Ordering::Relaxed) {
+        return Err(tr(
+            "音声ストリームが稼働していません。マイクを接続してからお試しください。",
+            "Audio stream is not running. Connect a microphone first.",
+        )
+        .to_string());
+    }
+    if st
+        .engine
+        .ai_capture
+        .shared
+        .replay_processing
+        .swap(true, Ordering::AcqRel)
+    {
+        return Ok(());
+    }
+
+    if let Ok(mut rs) = st.replay_state.lock() {
+        rs.last_error = None;
+        rs.last_notice = None;
+    }
+
+    let rx = st.engine.ai_capture.snapshot_replay_buffer();
+    let nc = st.engine.shared.nc_enabled.load(Ordering::Relaxed);
+    let mute = st.engine.shared.mic_muted.load(Ordering::Relaxed);
+    update_tray_ui(app, nc, mute);
+    let _ = app.emit("shizuka-state-changed", ());
+    let _ = app.emit("shizuka-replay-updated", ());
+
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let locale = i18n::current_locale();
+        let clip_res = tauri::async_runtime::spawn_blocking(move || {
+            rx.recv_timeout(Duration::from_secs(4)).map_err(|_| {
+                tr(
+                    "聞き逃しバッファの取得がタイムアウトしました",
+                    "Timed out reading replay audio buffer",
+                )
+                .to_string()
+            })?
+        })
+        .await
+        .map_err(|e| format!("Replay snapshot join error: {}", e))
+        .and_then(|r| r);
+
+        match clip_res {
+            Err(msg) => {
+                let st_bg = app_bg.state::<AppState>();
+                if let Ok(mut rs) = st_bg.replay_state.lock() {
+                    rs.last_error = Some(msg);
+                    rs.last_notice = None;
+                }
+                if sound_enabled {
+                    st_bg.cue.play(CueKind::DictationCancel, mon_dev);
+                }
+            }
+            Ok(clip) if clip.is_silent => {
+                let st_bg = app_bg.state::<AppState>();
+                if let Ok(mut rs) = st_bg.replay_state.lock() {
+                    rs.last_error = None;
+                    rs.last_notice = Some(
+                        tr(
+                            "直近のバッファ内に会話音声が見つかりませんでした",
+                            "No conversation speech detected in the recent replay buffer",
+                        )
+                        .to_string(),
+                    );
+                }
+                if sound_enabled {
+                    st_bg.cue.play(CueKind::DictationCancel, mon_dev);
+                }
+            }
+            Ok(clip) => {
+                match ai::providers::summarize_replay_audio(
+                    &ai_cfg,
+                    &clip.mixed_i16,
+                    clip.duration_sec,
+                    clip.had_mic_speech,
+                    clip.had_remote_audio,
+                    &clip.speaker_timeline,
+                    locale,
+                )
+                .await
+                {
+                    Err(err) => {
+                        let st_bg = app_bg.state::<AppState>();
+                        if let Ok(mut rs) = st_bg.replay_state.lock() {
+                            rs.last_error = Some(format!("{:#}", err));
+                            rs.last_notice = None;
+                        }
+                        if sound_enabled {
+                            st_bg.cue.play(CueKind::DictationCancel, mon_dev);
+                        }
+                    }
+                    Ok(payload) if payload.empty => {
+                        let st_bg = app_bg.state::<AppState>();
+                        if let Ok(mut rs) = st_bg.replay_state.lock() {
+                            rs.last_error = None;
+                            rs.last_notice = Some(
+                                tr(
+                                    "聞き取れる会話が検出されませんでした",
+                                    "No intelligible speech was detected",
+                                )
+                                .to_string(),
+                            );
+                        }
+                        if sound_enabled {
+                            st_bg.cue.play(CueKind::DictationCancel, mon_dev);
+                        }
+                    }
+                    Ok(payload) => {
+                        let now_ms = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
+                        let st_bg = app_bg.state::<AppState>();
+                        let entry_id = st_bg.next_replay_id.fetch_add(1, Ordering::Relaxed);
+                        if let Ok(mut rs) = st_bg.replay_state.lock() {
+                            rs.entries.insert(
+                                0,
+                                ReplaySummaryEntry {
+                                    id: entry_id,
+                                    headline: payload.headline,
+                                    points: payload.points,
+                                    translation: payload.translation,
+                                    model_used: payload.model_used,
+                                    duration_sec: clip.duration_sec,
+                                    had_remote_audio: clip.had_remote_audio,
+                                    created_epoch_ms: now_ms,
+                                },
+                            );
+                            rs.entries.truncate(MAX_REPLAY_HISTORY);
+                            rs.last_error = None;
+                            rs.last_notice = None;
+                        }
+                        if ai_cfg.floating_card_enabled {
+                            show_floating_summary_window(&app_bg);
+                        }
+                        if sound_enabled {
+                            st_bg.cue.play(CueKind::DictationDone, mon_dev);
+                        }
+                    }
+                }
+            }
+        }
+
+        let st_done = app_bg.state::<AppState>();
+        st_done
+            .engine
+            .ai_capture
+            .shared
+            .replay_processing
+            .store(false, Ordering::Relaxed);
+        let nc = st_done.engine.shared.nc_enabled.load(Ordering::Relaxed);
+        let mute = st_done.engine.shared.mic_muted.load(Ordering::Relaxed);
+        update_tray_ui(&app_bg, nc, mute);
+        let _ = app_bg.emit("shizuka-state-changed", ());
+        let _ = app_bg.emit("shizuka-replay-updated", ());
+    });
+
+    Ok(())
+}
+
+#[tauri::command]
+fn summarize_ai_replay(app: AppHandle) -> Result<(), String> {
+    summarize_ai_replay_flow(&app)
+}
+
+#[tauri::command]
+fn get_ai_replay_state(state: State<'_, AppState>) -> ReplayStateSnapshot {
+    state
+        .replay_state
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn clear_ai_replay_history(app: AppHandle, state: State<'_, AppState>) {
+    if let Ok(mut rs) = state.replay_state.lock() {
+        rs.entries.clear();
+        rs.last_error = None;
+        rs.last_notice = None;
+    }
+    if let Some(win) = app.get_webview_window(FLOATING_SUMMARY_WIN_LABEL) {
+        let _ = win.hide();
+    }
+    let _ = app.emit("shizuka-replay-updated", ());
+}
+
+#[tauri::command]
+fn open_main_ai_tab(app: AppHandle) {
+    if let Some(win) = app.get_webview_window(FLOATING_SUMMARY_WIN_LABEL) {
+        let _ = win.hide();
+    }
+    show_main_window(&app);
+    let _ = app.emit("shizuka-open-ai-tab", ());
+}
+
+#[tauri::command]
+fn dismiss_floating_summary(app: AppHandle) {
+    if let Some(win) = app.get_webview_window(FLOATING_SUMMARY_WIN_LABEL) {
+        let _ = win.hide();
+    }
+}
+
+#[tauri::command]
+fn copy_text_native(text: String) -> Result<(), String> {
+    ai::clipboard::copy_text_to_clipboard(&text).map_err(|e| format!("{:#}", e))
 }
 
 #[tauri::command]
@@ -1045,12 +2083,20 @@ pub fn run() {
                 start_minimized
             ));
 
-            let initial_cfg = AppConfig::load();
+            let mut initial_cfg = AppConfig::load();
+            ai::providers::normalize_ai_models(&mut initial_cfg.ai);
+            initial_cfg.ai.replay_buffer_minutes =
+                ai::capture::normalize_replay_minutes(initial_cfg.ai.replay_buffer_minutes);
             let init_locale = initial_cfg.language.resolve();
             i18n::set_active_locale(init_locale);
             let init_nc = initial_cfg.nc_enabled;
+            let init_replay_active =
+                initial_cfg.ai.enabled && initial_cfg.ai.replay_buffer_minutes > 0;
             let init_sc_nc = initial_cfg.shortcut_toggle_nc.clone();
             let init_sc_mute = initial_cfg.shortcut_toggle_mute.clone();
+            let init_sc_dict = initial_cfg.shortcut_toggle_dictation.clone();
+            let init_sc_cancel_dict = initial_cfg.shortcut_cancel_dictation.clone();
+            let init_sc_summarize_replay = initial_cfg.shortcut_summarize_replay.clone();
 
             let shared_cfg = Arc::new(Mutex::new(initial_cfg));
             let config_saver = ConfigSaver::spawn();
@@ -1065,6 +2111,10 @@ pub fn run() {
                 cue,
                 shortcuts: Mutex::new(ShortcutRegistry::default()),
                 update_progress: Arc::new(Mutex::new(UpdateProgressSnapshot::default())),
+                dictation_state: Arc::new(Mutex::new(DictationStateSnapshot::default())),
+                next_dictation_id: AtomicU64::new(1),
+                replay_state: Arc::new(Mutex::new(ReplayStateSnapshot::default())),
+                next_replay_id: AtomicU64::new(1),
                 tray_handles: Mutex::new(None),
                 start_minimized,
                 window_shown_once: AtomicBool::new(false),
@@ -1100,6 +2150,27 @@ pub fn run() {
                                 let cur = st.engine.shared.mic_muted.load(Ordering::Relaxed);
                                 apply_mic_muted(app_handle, !cur, true);
                             }
+                            Some(ShortcutAction::ToggleDictation) => {
+                                if let Err(msg) = toggle_ai_dictation_flow(app_handle) {
+                                    let st = app_handle.state::<AppState>();
+                                    if let Ok(mut ds) = st.dictation_state.lock() {
+                                        ds.last_error = Some(msg);
+                                    }
+                                    let _ = app_handle.emit("shizuka-dictation-updated", ());
+                                }
+                            }
+                            Some(ShortcutAction::CancelDictation) => {
+                                cancel_ai_dictation_flow(app_handle, true);
+                            }
+                            Some(ShortcutAction::SummarizeReplay) => {
+                                if let Err(msg) = summarize_ai_replay_flow(app_handle) {
+                                    let st = app_handle.state::<AppState>();
+                                    if let Ok(mut rs) = st.replay_state.lock() {
+                                        rs.last_error = Some(msg);
+                                    }
+                                    let _ = app_handle.emit("shizuka-replay-updated", ());
+                                }
+                            }
                             None => {}
                         }
                     })
@@ -1113,11 +2184,15 @@ pub fn run() {
                         app.handle(),
                         init_sc_nc.as_deref(),
                         init_sc_mute.as_deref(),
+                        init_sc_dict.as_deref(),
+                        init_sc_cancel_dict.as_deref(),
+                        init_sc_summarize_replay.as_deref(),
                     );
                 };
             }
 
-            let (show_lbl, nc_lbl, mute_lbl, quit_lbl) = tray_menu_labels(init_locale);
+            let (show_lbl, nc_lbl, mute_lbl, cancel_dict_lbl, summarize_lbl, quit_lbl) =
+                tray_menu_labels(init_locale);
             let show_item =
                 MenuItem::with_id(app, "show", show_lbl, true, None::<&str>)?;
             let toggle_item = CheckMenuItem::with_id(
@@ -1136,12 +2211,34 @@ pub fn run() {
                 false,
                 None::<&str>,
             )?;
+            let cancel_dict_item = MenuItem::with_id(
+                app,
+                "cancel_dictation",
+                cancel_dict_lbl,
+                false,
+                None::<&str>,
+            )?;
+            let summarize_replay_item = MenuItem::with_id(
+                app,
+                "summarize_replay",
+                summarize_lbl,
+                init_replay_active,
+                None::<&str>,
+            )?;
             let sep = PredefinedMenuItem::separator(app)?;
             let quit_item = MenuItem::with_id(app, "quit", quit_lbl, true, None::<&str>)?;
 
             let menu = Menu::with_items(
                 app,
-                &[&show_item, &toggle_item, &mute_item, &sep, &quit_item],
+                &[
+                    &show_item,
+                    &toggle_item,
+                    &mute_item,
+                    &cancel_dict_item,
+                    &summarize_replay_item,
+                    &sep,
+                    &quit_item,
+                ],
             )?;
 
             // Pre-decode tray icons once to avoid repeated PNG decoding on shortcut/tray toggles
@@ -1164,6 +2261,8 @@ pub fn run() {
                         show_item,
                         nc_item: toggle_item,
                         mute_item,
+                        cancel_dict_item,
+                        summarize_replay_item,
                         quit_item,
                     });
                 };
@@ -1171,7 +2270,7 @@ pub fn run() {
 
             let _tray = TrayIconBuilder::with_id(TRAY_ID)
                 .icon(init_icon)
-                .tooltip(tray_tooltip(init_locale, init_nc, false))
+                .tooltip(tray_tooltip(init_locale, init_nc, false, false))
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app_handle, event| match event.id.as_ref() {
@@ -1187,6 +2286,18 @@ pub fn run() {
                         let st = app_handle.state::<AppState>();
                         let cur = st.engine.shared.mic_muted.load(Ordering::Relaxed);
                         apply_mic_muted(app_handle, !cur, true);
+                    }
+                    "cancel_dictation" => {
+                        cancel_ai_dictation_flow(app_handle, true);
+                    }
+                    "summarize_replay" => {
+                        if let Err(msg) = summarize_ai_replay_flow(app_handle) {
+                            let st = app_handle.state::<AppState>();
+                            if let Ok(mut rs) = st.replay_state.lock() {
+                                rs.last_error = Some(msg);
+                            }
+                            let _ = app_handle.emit("shizuka-replay-updated", ());
+                        }
                     }
                     "quit" => {
                         shutdown_cleanly(app_handle);
@@ -1225,7 +2336,11 @@ pub fn run() {
             // Keep running in system tray / menu bar when window close [X] button is clicked
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
-                hide_main_window(window.app_handle());
+                if window.label() == FLOATING_SUMMARY_WIN_LABEL {
+                    let _ = window.hide();
+                } else {
+                    hide_main_window(window.app_handle());
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -1241,6 +2356,7 @@ pub fn run() {
             set_voice_gate_config,
             reset_voice_profile,
             set_model_variant,
+            reset_tuning_to_defaults,
             select_devices,
             set_stream_active,
             set_live_monitor,
@@ -1261,6 +2377,24 @@ pub fn run() {
             get_autostart_enabled,
             set_autostart_enabled,
             get_diagnostics_text,
+            get_ai_key_status,
+            set_ai_secret,
+            update_ai_settings,
+            set_ai_dictation_mode,
+            set_ai_replay_buffer_minutes,
+            test_ai_connection,
+            run_ai_sound_diagnosis,
+            cancel_ai_sound_diagnosis,
+            toggle_ai_dictation,
+            cancel_ai_dictation,
+            get_ai_dictation_state,
+            clear_ai_dictation_history,
+            summarize_ai_replay,
+            get_ai_replay_state,
+            clear_ai_replay_history,
+            open_main_ai_tab,
+            dismiss_floating_summary,
+            copy_text_native,
             quit_app,
         ])
         .build(tauri::generate_context!())

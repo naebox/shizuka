@@ -14,6 +14,9 @@ pub enum CueKind {
     NcOff,
     MuteOn,
     MuteOff,
+    DictationStart,
+    DictationDone,
+    DictationCancel,
 }
 
 /// Non-blocking synthesized audio feedback player for global shortcut & tray actions.
@@ -409,6 +412,141 @@ pub fn synthesize_cue_stereo(kind: CueKind, sample_rate: u32) -> Vec<[f32; 2]> {
                 },
             );
         }
+        //Crisp open 5th invitation for AI dictation start: E4 -> B4
+        CueKind::DictationStart => {
+            add_voice(
+                &mut left,
+                &mut right,
+                sr,
+                &VoiceSpec {
+                    start_ms: 0.0,
+                    f_start: 329.63,
+                    f_end: 329.63,
+                    glide_rate: 5.0,
+                    duration_ms: 135.0,
+                    gain: 0.13,
+                    decay: 2.8,
+                    attack_ms: 10.0,
+                    release_ms: 22.0,
+                    pan: -0.18,
+                    partials: VELVET_PARTIALS,
+                },
+            );
+            add_voice(
+                &mut left,
+                &mut right,
+                sr,
+                &VoiceSpec {
+                    start_ms: 46.0,
+                    f_start: 493.88,
+                    f_end: 493.88,
+                    glide_rate: 5.0,
+                    duration_ms: 205.0,
+                    gain: 0.15,
+                    decay: 2.9,
+                    attack_ms: 12.0,
+                    release_ms: 24.0,
+                    pan: 0.20,
+                    partials: PURE_PARTIALS,
+                },
+            );
+        }
+        // Luminous warm quintal bloom for dictation transcribed/copied: F#4 -> C#5 + G#5
+        CueKind::DictationDone => {
+            add_voice(
+                &mut left,
+                &mut right,
+                sr,
+                &VoiceSpec {
+                    start_ms: 0.0,
+                    f_start: 369.99,
+                    f_end: 369.99,
+                    glide_rate: 5.0,
+                    duration_ms: 155.0,
+                    gain: 0.12,
+                    decay: 2.7,
+                    attack_ms: 12.0,
+                    release_ms: 22.0,
+                    pan: -0.20,
+                    partials: VELVET_PARTIALS,
+                },
+            );
+            add_voice(
+                &mut left,
+                &mut right,
+                sr,
+                &VoiceSpec {
+                    start_ms: 44.0,
+                    f_start: 554.37,
+                    f_end: 554.37,
+                    glide_rate: 5.0,
+                    duration_ms: 215.0,
+                    gain: 0.14,
+                    decay: 2.9,
+                    attack_ms: 14.0,
+                    release_ms: 24.0,
+                    pan: 0.16,
+                    partials: VELVET_PARTIALS,
+                },
+            );
+            add_voice(
+                &mut left,
+                &mut right,
+                sr,
+                &VoiceSpec {
+                    start_ms: 68.0,
+                    f_start: 830.61,
+                    f_end: 830.61,
+                    glide_rate: 5.0,
+                    duration_ms: 195.0,
+                    gain: 0.075,
+                    decay: 3.3,
+                    attack_ms: 16.0,
+                    release_ms: 24.0,
+                    pan: 0.26,
+                    partials: PURE_PARTIALS,
+                },
+            );
+        }
+        // Quiet downward step for cancelled / silent dictation: E4 -> B3
+        CueKind::DictationCancel => {
+            add_voice(
+                &mut left,
+                &mut right,
+                sr,
+                &VoiceSpec {
+                    start_ms: 0.0,
+                    f_start: 329.63,
+                    f_end: 329.63,
+                    glide_rate: 5.0,
+                    duration_ms: 115.0,
+                    gain: 0.13,
+                    decay: 3.2,
+                    attack_ms: 10.0,
+                    release_ms: 22.0,
+                    pan: 0.16,
+                    partials: PURE_PARTIALS,
+                },
+            );
+            add_voice(
+                &mut left,
+                &mut right,
+                sr,
+                &VoiceSpec {
+                    start_ms: 48.0,
+                    f_start: 246.94,
+                    f_end: 246.94,
+                    glide_rate: 5.0,
+                    duration_ms: 185.0,
+                    gain: 0.13,
+                    decay: 3.3,
+                    attack_ms: 14.0,
+                    release_ms: 24.0,
+                    pan: -0.18,
+                    partials: PURE_PARTIALS,
+                },
+            );
+        }
     }
 
     let wet_body = apply_micro_reverb(&left, &right, sr, 0.30);
@@ -574,6 +712,9 @@ mod tests {
             CueKind::NcOff,
             CueKind::MuteOn,
             CueKind::MuteOff,
+            CueKind::DictationStart,
+            CueKind::DictationDone,
+            CueKind::DictationCancel,
         ] {
             let stereo = synthesize_cue_stereo(kind, 48_000);
             assert!(

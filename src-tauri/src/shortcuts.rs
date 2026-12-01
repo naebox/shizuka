@@ -13,6 +13,43 @@ const TRIGGER_DEBOUNCE: Duration = Duration::from_millis(200);
 pub enum ShortcutAction {
     ToggleNc,
     ToggleMute,
+    ToggleDictation,
+    CancelDictation,
+    SummarizeReplay,
+}
+
+impl ShortcutAction {
+    pub const ALL: [Self; 5] = [
+        Self::ToggleNc,
+        Self::ToggleMute,
+        Self::ToggleDictation,
+        Self::CancelDictation,
+        Self::SummarizeReplay,
+    ];
+
+    fn slot_index(self) -> usize {
+        match self {
+            Self::ToggleNc => 0,
+            Self::ToggleMute => 1,
+            Self::ToggleDictation => 2,
+            Self::CancelDictation => 3,
+            Self::SummarizeReplay => 4,
+        }
+    }
+
+    fn label_for(self, locale: Locale) -> &'static str {
+        match self {
+            Self::ToggleNc => tr_for(locale, "ノイズ除去", "Noise cancellation"),
+            Self::ToggleMute => tr_for(locale, "マイクミュート", "Mic mute"),
+            Self::ToggleDictation => tr_for(locale, "AI 音声入力", "AI dictation"),
+            Self::CancelDictation => {
+                tr_for(locale, "AI 音声入力キャンセル", "Cancel AI dictation")
+            }
+            Self::SummarizeReplay => {
+                tr_for(locale, "聞き逃し要約", "Replay summary")
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -45,8 +82,11 @@ impl ShortcutParseIssue {
 #[derive(Debug, Clone)]
 enum StartupWarning {
     ParseIssue(ShortcutParseIssue),
-    RegisterNcFailed { raw: String, err: String },
-    RegisterMuteFailed { raw: String, err: String },
+    RegisterFailed {
+        action: ShortcutAction,
+        raw: String,
+        err: String,
+    },
     DuplicateBinding,
 }
 
@@ -54,30 +94,24 @@ impl StartupWarning {
     fn format_for(&self, locale: Locale) -> String {
         match self {
             Self::ParseIssue(issue) => issue.format_for(locale),
-            Self::RegisterNcFailed { raw, err } => match locale {
+            Self::RegisterFailed { action, raw, err } => match locale {
                 Locale::Ja => format!(
-                    "ノイズ除去ショートカット（{}）を登録できませんでした: {}",
-                    raw, err
+                    "{}ショートカット（{}）を登録できませんでした: {}",
+                    action.label_for(locale),
+                    raw,
+                    err
                 ),
                 Locale::En => format!(
-                    "Could not register noise cancellation shortcut ({}): {}",
-                    raw, err
-                ),
-            },
-            Self::RegisterMuteFailed { raw, err } => match locale {
-                Locale::Ja => format!(
-                    "マイクミュートショートカット（{}）を登録できませんでした: {}",
-                    raw, err
-                ),
-                Locale::En => format!(
-                    "Could not register mic mute shortcut ({}): {}",
-                    raw, err
+                    "Could not register {} shortcut ({}): {}",
+                    action.label_for(locale),
+                    raw,
+                    err
                 ),
             },
             Self::DuplicateBinding => tr_for(
                 locale,
-                "ノイズ除去とマイクミュートに同じショートカットが設定されています。",
-                "Noise cancellation and mic mute are assigned the same shortcut.",
+                "複数の操作に同じショートカットが重複して設定されています。",
+                "Multiple actions are assigned the same shortcut.",
             )
             .to_string(),
         }
@@ -144,11 +178,9 @@ pub fn validate_and_parse_shortcut(raw: &str) -> Result<Shortcut, String> {
 
 #[derive(Default)]
 pub struct ShortcutRegistry {
-    toggle_nc: Option<Shortcut>,
-    toggle_mute: Option<Shortcut>,
+    bindings: [Option<Shortcut>; 5],
     paused: bool,
-    last_triggered_nc: Option<Instant>,
-    last_triggered_mute: Option<Instant>,
+    last_triggered: [Option<Instant>; 5],
     startup_warnings: Vec<StartupWarning>,
 }
 
@@ -158,39 +190,39 @@ impl ShortcutRegistry {
         app: &AppHandle,
         nc_raw: Option<&str>,
         mute_raw: Option<&str>,
+        dictation_raw: Option<&str>,
+        cancel_dictation_raw: Option<&str>,
+        summarize_replay_raw: Option<&str>,
     ) {
         let mut warnings = Vec::new();
         let manager = app.global_shortcut();
+        let initial_pairs = [
+            (ShortcutAction::ToggleNc, nc_raw),
+            (ShortcutAction::ToggleMute, mute_raw),
+            (ShortcutAction::ToggleDictation, dictation_raw),
+            (ShortcutAction::CancelDictation, cancel_dictation_raw),
+            (ShortcutAction::SummarizeReplay, summarize_replay_raw),
+        ];
 
-        if let Some(raw) = nc_raw.map(str::trim).filter(|s| !s.is_empty()) {
-            match parse_shortcut_inner(raw) {
-                Ok(sc) => match manager.register(sc) {
-                    Ok(()) => self.toggle_nc = Some(sc),
-                    Err(e) => warnings.push(StartupWarning::RegisterNcFailed {
-                        raw: raw.to_string(),
-                        err: e.to_string(),
-                    }),
-                },
-                Err(issue) => warnings.push(StartupWarning::ParseIssue(issue)),
-            }
-        }
-
-        if let Some(raw) = mute_raw.map(str::trim).filter(|s| !s.is_empty()) {
-            match parse_shortcut_inner(raw) {
-                Ok(sc) => {
-                    if self.toggle_nc == Some(sc) {
-                        warnings.push(StartupWarning::DuplicateBinding);
-                    } else {
-                        match manager.register(sc) {
-                            Ok(()) => self.toggle_mute = Some(sc),
-                            Err(e) => warnings.push(StartupWarning::RegisterMuteFailed {
-                                raw: raw.to_string(),
-                                err: e.to_string(),
-                            }),
+        for (action, raw_opt) in initial_pairs {
+            if let Some(raw) = raw_opt.map(str::trim).filter(|s| !s.is_empty()) {
+                match parse_shortcut_inner(raw) {
+                    Ok(sc) => {
+                        if self.bindings.iter().flatten().any(|existing| *existing == sc) {
+                            warnings.push(StartupWarning::DuplicateBinding);
+                        } else {
+                            match manager.register(sc) {
+                                Ok(()) => self.bindings[action.slot_index()] = Some(sc),
+                                Err(e) => warnings.push(StartupWarning::RegisterFailed {
+                                    action,
+                                    raw: raw.to_string(),
+                                    err: e.to_string(),
+                                }),
+                            }
                         }
                     }
+                    Err(issue) => warnings.push(StartupWarning::ParseIssue(issue)),
                 }
-                Err(issue) => warnings.push(StartupWarning::ParseIssue(issue)),
             }
         }
 
@@ -227,25 +259,20 @@ impl ShortcutRegistry {
             None => None,
         };
 
-        let other_shortcut = match action {
-            ShortcutAction::ToggleNc => self.toggle_mute,
-            ShortcutAction::ToggleMute => self.toggle_nc,
-        };
-        if let (Some(new_sc), Some(other_sc)) = (new_shortcut, other_shortcut) {
-            if new_sc == other_sc {
-                return Err(tr(
-                    "もう一方の操作と同じショートカットは登録できません。別のキーを指定してください。",
-                    "This shortcut is already assigned to the other action. Please choose a different key.",
-                )
-                .to_string());
+        let target_idx = action.slot_index();
+        if let Some(new_sc) = new_shortcut {
+            for (idx, existing) in self.bindings.iter().enumerate() {
+                if idx != target_idx && *existing == Some(new_sc) {
+                    return Err(tr(
+                        "他の操作と同じショートカットは登録できません。別のキーを指定してください。",
+                        "This shortcut is already assigned to another action. Please choose a different key.",
+                    )
+                    .to_string());
+                }
             }
         }
 
-        let old_shortcut = match action {
-            ShortcutAction::ToggleNc => self.toggle_nc,
-            ShortcutAction::ToggleMute => self.toggle_mute,
-        };
-
+        let old_shortcut = self.bindings[target_idx];
         let manager = app.global_shortcut();
         let was_paused = self.paused;
 
@@ -270,8 +297,12 @@ impl ShortcutRegistry {
                     let _ = manager.register(old_sc);
                 }
                 if was_paused {
-                    if let Some(other_sc) = other_shortcut {
-                        let _ = manager.register(other_sc);
+                    for (idx, other_opt) in self.bindings.iter().enumerate() {
+                        if idx != target_idx {
+                            if let Some(other_sc) = *other_opt {
+                                let _ = manager.register(other_sc);
+                            }
+                        }
                     }
                     self.paused = false;
                 }
@@ -289,16 +320,17 @@ impl ShortcutRegistry {
         }
 
         if was_paused {
-            if let Some(other_sc) = other_shortcut {
-                let _ = manager.register(other_sc);
+            for (idx, other_opt) in self.bindings.iter().enumerate() {
+                if idx != target_idx {
+                    if let Some(other_sc) = *other_opt {
+                        let _ = manager.register(other_sc);
+                    }
+                }
             }
             self.paused = false;
         }
 
-        match action {
-            ShortcutAction::ToggleNc => self.toggle_nc = new_shortcut,
-            ShortcutAction::ToggleMute => self.toggle_mute = new_shortcut,
-        }
+        self.bindings[target_idx] = new_shortcut;
         self.startup_warnings.clear();
         Ok(cleaned.map(String::from))
     }
@@ -310,24 +342,16 @@ impl ShortcutRegistry {
         }
         let manager = app.global_shortcut();
         if paused {
-            if let Some(sc) = self.toggle_nc {
-                let _ = manager.unregister(sc);
-            }
-            if let Some(sc) = self.toggle_mute {
-                let _ = manager.unregister(sc);
+            for sc in self.bindings.iter().flatten() {
+                let _ = manager.unregister(*sc);
             }
             self.paused = true;
             Ok(())
         } else {
             self.paused = false;
             let mut failed = Vec::new();
-            if let Some(sc) = self.toggle_nc {
-                if let Err(e) = manager.register(sc) {
-                    failed.push(format!("{}", e));
-                }
-            }
-            if let Some(sc) = self.toggle_mute {
-                if let Err(e) = manager.register(sc) {
+            for sc in self.bindings.iter().flatten() {
+                if let Err(e) = manager.register(*sc) {
                     failed.push(format!("{}", e));
                 }
             }
@@ -348,21 +372,18 @@ impl ShortcutRegistry {
             return None;
         }
         let now = Instant::now();
-        let (action, last_slot) = if self.toggle_nc == Some(*shortcut) {
-            (ShortcutAction::ToggleNc, &mut self.last_triggered_nc)
-        } else if self.toggle_mute == Some(*shortcut) {
-            (ShortcutAction::ToggleMute, &mut self.last_triggered_mute)
-        } else {
-            return None;
-        };
+        let matched_action = ShortcutAction::ALL
+            .into_iter()
+            .find(|act| self.bindings[act.slot_index()] == Some(*shortcut))?;
+        let slot_idx = matched_action.slot_index();
 
-        if let Some(last) = *last_slot {
+        if let Some(last) = self.last_triggered[slot_idx] {
             if now.duration_since(last) < TRIGGER_DEBOUNCE {
                 return None;
             }
         }
-        *last_slot = Some(now);
-        Some(action)
+        self.last_triggered[slot_idx] = Some(now);
+        Some(matched_action)
     }
 }
 
@@ -375,6 +396,7 @@ mod tests {
         assert!(validate_and_parse_shortcut("Control+Shift+KeyM").is_ok());
         assert!(validate_and_parse_shortcut("Alt+KeyN").is_ok());
         assert!(validate_and_parse_shortcut("Super+Shift+KeyD").is_ok());
+        assert!(validate_and_parse_shortcut("Alt+Space").is_ok());
         assert!(validate_and_parse_shortcut("F9").is_ok());
         assert!(validate_and_parse_shortcut("Pause").is_ok());
 
@@ -390,10 +412,12 @@ mod tests {
     fn test_shortcut_match_triggered_independent_debounce_and_pause() {
         let nc = validate_and_parse_shortcut("Control+Shift+KeyN").unwrap();
         let mute = validate_and_parse_shortcut("Control+Shift+KeyM").unwrap();
+        let dict = validate_and_parse_shortcut("Alt+Space").unwrap();
+        let cancel = validate_and_parse_shortcut("Alt+Escape").unwrap();
+        let replay = validate_and_parse_shortcut("Control+Shift+KeyR").unwrap();
 
         let mut reg = ShortcutRegistry {
-            toggle_nc: Some(nc),
-            toggle_mute: Some(mute),
+            bindings: [Some(nc), Some(mute), Some(dict), Some(cancel), Some(replay)],
             ..Default::default()
         };
 
@@ -401,13 +425,29 @@ mod tests {
         assert_eq!(reg.match_triggered(&nc), Some(ShortcutAction::ToggleNc));
         assert_eq!(reg.match_triggered(&nc), None);
 
-        // Pressing Mute immediately after NC must STILL trigger (independent debounce slots)
+        // Pressing Mute / Dictation / Cancel / Replay immediately after NC must STILL trigger (independent debounce slots)
         assert_eq!(reg.match_triggered(&mute), Some(ShortcutAction::ToggleMute));
         assert_eq!(reg.match_triggered(&mute), None);
+        assert_eq!(
+            reg.match_triggered(&dict),
+            Some(ShortcutAction::ToggleDictation)
+        );
+        assert_eq!(reg.match_triggered(&dict), None);
+        assert_eq!(
+            reg.match_triggered(&cancel),
+            Some(ShortcutAction::CancelDictation)
+        );
+        assert_eq!(reg.match_triggered(&cancel), None);
+        assert_eq!(
+            reg.match_triggered(&replay),
+            Some(ShortcutAction::SummarizeReplay)
+        );
+        assert_eq!(reg.match_triggered(&replay), None);
 
         // When paused (recording a new key), all triggers are suppressed
         reg.paused = true;
-        reg.last_triggered_nc = None;
+        reg.last_triggered = [None; 5];
         assert_eq!(reg.match_triggered(&nc), None);
+        assert_eq!(reg.match_triggered(&dict), None);
     }
 }

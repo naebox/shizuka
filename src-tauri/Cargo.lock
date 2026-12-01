@@ -4508,10 +4508,11 @@ dependencies = [
 
 [[package]]
 name = "shizuka"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "audio_thread_priority",
+ "base64 0.23.1",
  "coreaudio-rs",
  "cpal",
  "deep_filter",
@@ -4528,6 +4529,7 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-foundation",
  "realfft",
+ "reqwest",
  "ringbuf",
  "rubato 0.16.2",
  "serde",

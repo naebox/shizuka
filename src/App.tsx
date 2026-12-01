@@ -1,5 +1,7 @@
 import {
   type CSSProperties,
+  type FocusEvent as ReactFocusEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
   useCallback,
   useEffect,
   useId,
@@ -11,6 +13,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   ArrowLeft,
+  ArrowRight,
   AudioLines,
   Check,
   CheckCircle2,
@@ -25,8 +28,10 @@ import {
   Moon,
   Play,
   RefreshCw,
+  RotateCcw,
   Settings,
   Sliders,
+  Sparkles,
   Square,
   Sun,
   TriangleAlert,
@@ -35,6 +40,13 @@ import {
   Waves,
   X,
 } from "lucide-react";
+import {
+  AiSettingsPanel,
+  formatProviderName,
+  hasKeyForProvider,
+} from "./components/AiSettingsPanel";
+import { AiAssistTab } from "./components/AiAssistTab";
+import { AiSoundDiagnosisBox } from "./components/AiSoundDiagnosisBox";
 import {
   AecLiveBadge,
   AgcLiveBadge,
@@ -62,6 +74,7 @@ import {
   useDiscreteTelemetry,
 } from "./telemetryStore";
 import type {
+  AiKeyStatus,
   AppConfig,
   AudioTelemetry,
   DeviceListResponse,
@@ -77,6 +90,10 @@ import type {
 const supportsNativeSwitch =
   typeof HTMLInputElement !== "undefined" &&
   "switch" in HTMLInputElement.prototype;
+
+const supportsFocusGroup =
+  typeof HTMLElement !== "undefined" &&
+  "focusGroup" in HTMLElement.prototype;
 
 const COLOR_SCHEME_STORAGE_KEY = "color-scheme";
 
@@ -129,6 +146,7 @@ const UNMODIFIED_ALLOWED_CODES = new Set([
 
 const SUPPORTED_PRIMARY_CODES = new Set([
   ...UNMODIFIED_ALLOWED_CODES,
+  "Escape",
   "Space",
   "Minus",
   "Equal",
@@ -208,6 +226,7 @@ function buildAcceleratorFromKeyEvent(
 }
 
 const KEY_DISPLAY_MAP: Record<string, string> = {
+  Escape: "Esc",
   Space: "Space",
   Minus: "-",
   Equal: "=",
@@ -474,13 +493,23 @@ export function App() {
   const cueSoundSwitchId = `${uid}-cue-sound-switch`;
   const cueSoundHintId = `${uid}-cue-sound-hint`;
   const updateProgressId = `${uid}-update-progress`;
+  const audioTabId = `${uid}-tab-audio`;
+  const aiTabId = `${uid}-tab-ai`;
 
   const settingsDialogRef = useRef<HTMLDialogElement | null>(null);
+  const topbarRef = useRef<HTMLElement | null>(null);
+  const audioTabRef = useRef<HTMLButtonElement | null>(null);
+  const aiTabRef = useRef<HTMLButtonElement | null>(null);
+  const audioPanelRef = useRef<HTMLDivElement | null>(null);
+  const aiPanelRef = useRef<HTMLDivElement | null>(null);
   const activeLangInputRef = useRef<HTMLInputElement | null>(null);
   const autostartInputRef = useRef<HTMLInputElement | null>(null);
   const releaseNotesTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const aiSettingsTriggerRef = useRef<HTMLButtonElement | null>(null);
   const releaseNotesBackRef = useRef<HTMLButtonElement | null>(null);
-  const settingsViewRef = useRef<"main" | "release_notes">("main");
+  const settingsViewRef = useRef<"main" | "release_notes" | "ai_settings">(
+    "main"
+  );
   const lastReconnectCountRef = useRef<number | null>(null);
   const lastConfigRevisionRef = useRef<number | null>(null);
   const recordingActionRef = useRef<ShortcutAction | null>(null);
@@ -523,9 +552,17 @@ export function App() {
     error: null,
   });
   const [updateError, setUpdateError] = useState<string | null>(null);
-  const [settingsView, setSettingsView] = useState<"main" | "release_notes">(
-    "main"
-  );
+  const [settingsView, setSettingsView] = useState<
+    "main" | "release_notes" | "ai_settings"
+  >("main");
+  const [activeMainTab, setActiveMainTab] = useState<"audio" | "ai">("audio");
+  const [aiKeyStatus, setAiKeyStatus] = useState<AiKeyStatus>({
+    gemini: false,
+    openai: false,
+    claude: false,
+    custom: false,
+    stt: false,
+  });
   const [installingDriver, setInstallingDriver] = useState(false);
   const [installMessage, setInstallMessage] = useState<{
     ok: boolean;
@@ -626,11 +663,27 @@ export function App() {
     });
   }, []);
 
+  const openAiSettingsView = useCallback(() => {
+    void invoke<AiKeyStatus>("get_ai_key_status")
+      .then(setAiKeyStatus)
+      .catch(() => {});
+    settingsViewRef.current = "ai_settings";
+    setSettingsView("ai_settings");
+    window.requestAnimationFrame(() => {
+      releaseNotesBackRef.current?.focus({ preventScroll: true });
+    });
+  }, []);
+
   const returnToSettingsMain = useCallback(() => {
+    const prevView = settingsViewRef.current;
     settingsViewRef.current = "main";
     setSettingsView("main");
     window.requestAnimationFrame(() => {
-      releaseNotesTriggerRef.current?.focus({ preventScroll: true });
+      if (prevView === "ai_settings") {
+        aiSettingsTriggerRef.current?.focus({ preventScroll: true });
+      } else {
+        releaseNotesTriggerRef.current?.focus({ preventScroll: true });
+      }
     });
   }, []);
 
@@ -647,6 +700,9 @@ export function App() {
     void invoke<boolean>("get_autostart_enabled")
       .then(setAutostartEnabled)
       .catch(() => {});
+    void invoke<AiKeyStatus>("get_ai_key_status")
+      .then(setAiKeyStatus)
+      .catch(() => {});
     void invoke<string | null>("get_shortcut_warning")
       .then((warn) => {
         if (warn) setShortcutError(warn);
@@ -660,6 +716,65 @@ export function App() {
     });
   }, []);
 
+  const openAiSettingsModal = useCallback(() => {
+    openSettingsDialog();
+    openAiSettingsView();
+  }, [openSettingsDialog, openAiSettingsView]);
+
+  // Support find-in-page (`hidden="until-found"`) switching to the matched top-level tab
+  const hasAiCfg = Boolean(config?.ai);
+  useEffect(() => {
+    const audioEl = audioPanelRef.current;
+    const aiEl = aiPanelRef.current;
+    const onAudioMatch = () => setActiveMainTab("audio");
+    const onAiMatch = () => setActiveMainTab("ai");
+    audioEl?.addEventListener("beforematch", onAudioMatch);
+    aiEl?.addEventListener("beforematch", onAiMatch);
+    return () => {
+      audioEl?.removeEventListener("beforematch", onAudioMatch);
+      aiEl?.removeEventListener("beforematch", onAiMatch);
+    };
+  }, [hasAiCfg, config?.ai?.enabled, aiKeyStatus]);
+
+  const handleTablistFocusIn = useCallback(
+    (e: ReactFocusEvent<HTMLDivElement>) => {
+      const target = e.target as Element | null;
+      if (target && target === audioTabRef.current) {
+        setActiveMainTab("audio");
+      } else if (target && target === aiTabRef.current) {
+        setActiveMainTab("ai");
+      }
+    },
+    []
+  );
+
+  // <= 15-line WKWebView / pre-focusgroup arrow-key selection-follows-focus fallback
+  const handleTablistKeyDown = useCallback(
+    (e: ReactKeyboardEvent<HTMLDivElement>) => {
+      if (supportsFocusGroup) return;
+      if (
+        e.key !== "ArrowLeft" &&
+        e.key !== "ArrowRight" &&
+        e.key !== "Home" &&
+        e.key !== "End"
+      ) {
+        return;
+      }
+      e.preventDefault();
+      const next =
+        e.key === "Home"
+          ? "audio"
+          : e.key === "End"
+          ? "ai"
+          : activeMainTab === "audio"
+          ? "ai"
+          : "audio";
+      setActiveMainTab(next);
+      (next === "audio" ? audioTabRef.current : aiTabRef.current)?.focus();
+    },
+    [activeMainTab]
+  );
+
   // Capture keyboard shortcut while recording inside Settings dialog
   useEffect(() => {
     if (recordingAction === null) return;
@@ -672,7 +787,13 @@ export function App() {
         return;
       }
 
-      if (e.code === "Escape" || e.key === "Escape") {
+      if (
+        (e.code === "Escape" || e.key === "Escape") &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        !e.shiftKey &&
+        !e.metaKey
+      ) {
         setShortcutError(null);
         void stopShortcutRecording();
         return;
@@ -752,7 +873,7 @@ export function App() {
       if (
         (e.code === "Escape" || e.key === "Escape") &&
         recordingActionRef.current === null &&
-        settingsViewRef.current === "release_notes"
+        settingsViewRef.current !== "main"
       ) {
         e.preventDefault();
         e.stopPropagation();
@@ -772,7 +893,7 @@ export function App() {
         void stopShortcutRecording();
         return;
       }
-      if (settingsViewRef.current === "release_notes") {
+      if (settingsViewRef.current !== "main") {
         e.preventDefault();
         returnToSettingsMain();
         return;
@@ -817,15 +938,57 @@ export function App() {
       dialog.addEventListener("pointerup", onPointerUp);
     }
 
-    // WKWebView fallback: Safari ignores `overscroll-behavior: contain` on non-scrollable
-    // areas (backdrop/header/footer) and chains new wheel gestures started at scroll boundaries.
+    // Prevent background scroll chaining both for WKWebView `<dialog>` boundaries and for
+    // Chromium top-layer `::picker(select)` menus (whose ScrollTree parent is the root viewport,
+    // even though `<option>` events bubble through `.settings-dialog-body` in the DOM tree).
+    const findOpenSelect = (): HTMLSelectElement | null => {
+      try {
+        return document.querySelector<HTMLSelectElement>("select:open");
+      } catch {
+        return null;
+      }
+    };
     const canScrollY = (el: HTMLElement, dy: number) =>
       (dy < 0 && el.scrollTop > 0) ||
       (dy > 0 && el.scrollTop + el.clientHeight < el.scrollHeight - 1);
     const onWheel = (e: WheelEvent) => {
-      if (e.ctrlKey || !dialog.open) return;
+      if (e.ctrlKey) return;
+      const targetEl = e.target instanceof Element ? e.target : null;
+      const optionSelect = targetEl
+        ?.closest("option, optgroup")
+        ?.closest("select");
+      const openSelect =
+        (optionSelect instanceof HTMLSelectElement ? optionSelect : null) ??
+        findOpenSelect();
+
+      if (openSelect) {
+        const opts = openSelect.options;
+        if (targetEl && openSelect.contains(targetEl) && opts.length > 1) {
+          const spanPx =
+            opts[opts.length - 1].getBoundingClientRect().bottom -
+            opts[0].getBoundingClientRect().top;
+          const rootRem =
+            parseFloat(getComputedStyle(document.documentElement).fontSize) ||
+            16;
+          const maxInnerPx =
+            Math.min(15 * rootRem, window.innerHeight * 0.55) - 0.75 * rootRem;
+          if (spanPx > maxInnerPx - 2) {
+            return;
+          }
+        }
+        e.preventDefault();
+        return;
+      }
+
+      if (!dialog.open) return;
+      if (!targetEl || !dialog.contains(targetEl)) {
+        e.preventDefault();
+        return;
+      }
+
       for (
-        let el = e.target instanceof HTMLElement ? e.target : null;
+        let el: HTMLElement | null =
+          targetEl instanceof HTMLElement ? targetEl : targetEl.parentElement;
         el && el !== dialog;
         el = el.parentElement
       ) {
@@ -839,13 +1002,13 @@ export function App() {
       }
       e.preventDefault();
     };
-    dialog.addEventListener("wheel", onWheel, { passive: false });
+    window.addEventListener("wheel", onWheel, { passive: false });
 
     return () => {
       dialog.removeEventListener("close", onClose);
       dialog.removeEventListener("keydown", onDialogKeyDown);
       dialog.removeEventListener("cancel", onCancel);
-      dialog.removeEventListener("wheel", onWheel);
+      window.removeEventListener("wheel", onWheel);
       if (!supportsClosedBy) {
         dialog.removeEventListener("pointerdown", onPointerDown);
         dialog.removeEventListener("pointerup", onPointerUp);
@@ -869,7 +1032,7 @@ export function App() {
 
     void (async () => {
       const initialStored = readStoredColorScheme();
-      const [, ver, devs, cfg, resolvedLoc, autostart, initTelem] =
+      const [, ver, devs, cfg, resolvedLoc, autostart, initTelem, initAiKeys] =
         await Promise.all([
           applyColorSchemeMeta(initialStored ?? "light dark"),
           invoke<string>("get_app_version").catch(() => ""),
@@ -878,6 +1041,7 @@ export function App() {
           invoke<Locale>("get_resolved_locale").catch(() => null),
           invoke<boolean>("get_autostart_enabled").catch(() => false),
           invoke<AudioTelemetry>("get_telemetry").catch(() => null),
+          invoke<AiKeyStatus>("get_ai_key_status").catch(() => null),
         ]);
 
       if (!active) return;
@@ -889,6 +1053,7 @@ export function App() {
       if (devs) setDevices(devs);
       if (cfg) setConfig(cfg);
       setAutostartEnabled(autostart);
+      if (initAiKeys) setAiKeyStatus(initAiKeys);
       if (initTelem) {
         lastReconnectCountRef.current = initTelem.status.reconnect_count;
         lastConfigRevisionRef.current = initTelem.config_revision;
@@ -912,11 +1077,15 @@ export function App() {
         const u2 = await listen("shizuka-state-changed", () => {
           refreshTelemetryNow();
         });
+        const u3 = await listen("shizuka-open-ai-tab", () => {
+          setActiveMainTab("ai");
+        });
         if (!active) {
           u1();
           u2();
+          u3();
         } else {
-          unlisteners.push(u1, u2);
+          unlisteners.push(u1, u2, u3);
         }
       } catch {
         // Fallback: keep polling tied to document visibility if event listener is unavailable
@@ -1158,6 +1327,22 @@ export function App() {
         void invoke<AppConfig>("get_config")
           .then(setConfig)
           .catch(() => {});
+      }
+    }
+  };
+
+  const handleResetTuningDefaults = async () => {
+    setActionError(null);
+    const seq = ++paramSeqRef.current;
+    try {
+      const updated = await invoke<AppConfig>("reset_tuning_to_defaults");
+      if (seq === paramSeqRef.current) {
+        setConfig(updated);
+        refreshTelemetryNow();
+      }
+    } catch (err) {
+      if (seq === paramSeqRef.current) {
+        setActionError(t.errors.updateDspFailed(formatIpcError(err)));
       }
     }
   };
@@ -1432,6 +1617,20 @@ export function App() {
   };
 
   const languagePref: LanguagePreference = config?.language ?? "auto";
+  const aiCfg = config?.ai;
+  const aiProviderLabel = aiCfg
+    ? formatProviderName(aiCfg.provider, t)
+    : "Google Gemini";
+  const aiHasKeyOrCustom = aiCfg
+    ? aiCfg.provider === "custom_openai" ||
+      hasKeyForProvider(aiKeyStatus, aiCfg.provider)
+    : false;
+  const aiReady = Boolean(aiCfg?.enabled && aiHasKeyOrCustom);
+  const effectiveMainTab: "audio" | "ai" = aiReady ? activeMainTab : "audio";
+  const dictRecording = telemetry?.ai_dict_recording ?? false;
+  const dictProcessing = telemetry?.ai_dict_processing ?? false;
+  const dictMutedVirtual = telemetry?.ai_dict_muted_virtual ?? false;
+  const replayProcessing = telemetry?.ai_replay_processing ?? false;
   const modelVariant: ModelVariant =
     config?.model_variant ?? telemetry?.model_variant ?? "standard";
   const attenDb = config?.atten_lim_db ?? 65;
@@ -1503,6 +1702,18 @@ export function App() {
     vadThreshDb > 0
       ? `+${vadThreshDb.toFixed(1)} dB`
       : `${vadThreshDb.toFixed(1)} dB`;
+  const isTuningModified =
+    modelVariant !== "standard" ||
+    Math.abs(attenDb - 65) >= 0.5 ||
+    Math.abs(pfBeta - 0.0) >= 0.001 ||
+    Math.abs(gainDb - 0.0) >= 0.1 ||
+    !hpfEnabled ||
+    agcEnabled ||
+    aecEnabled ||
+    !vadGateEnabled ||
+    Math.abs(vadThreshDb - -5.0) >= 0.1 ||
+    voiceGateEnabled ||
+    Math.abs(voiceGateThresh - 0.28) >= 0.005;
 
   // Detect configured devices that are temporarily unplugged so <select> never falsely displays
   // system default while the backend is waiting to auto-reconnect the configured hardware.
@@ -1533,17 +1744,18 @@ export function App() {
     <div className="app-shell">
       <div className="topbar-sticky">
         <header
+          ref={topbarRef}
           className={`topbar ${isMac ? "is-mac" : "is-win"}`}
           data-tauri-drag-region="deep"
         >
-          <h1 className="visually-hidden">Shizuka</h1>
           <div className="topbar-start">
-            {!isMac && (
+            <div className="topbar-brand">
               <ShizukaMark
                 active={Boolean(telemetry?.stream_running && ncEnabled)}
                 muted={micMuted}
               />
-            )}
+              <h1 className="topbar-brand-title">Shizuka</h1>
+            </div>
           </div>
           <div className="topbar-end">
             <div className="topbar-actions">
@@ -1647,7 +1859,16 @@ export function App() {
         </header>
       </div>
 
-      <main className="main-stack">
+      <div
+        className="app-scroll-body"
+        onScroll={(e) => {
+          topbarRef.current?.toggleAttribute(
+            "data-scrolled",
+            e.currentTarget.scrollTop > 2
+          );
+        }}
+      >
+        <main className="main-stack">
         {connState === "waiting_device" && (
           <div className="status-banner" role="status">
             <span className="status-banner-dot" aria-hidden="true" />
@@ -1681,6 +1902,78 @@ export function App() {
           </div>
         )}
 
+        {aiReady && (
+          <div
+            role="tablist"
+            aria-label={t.tabs.ariaLabel}
+            className="top-tablist"
+            onFocus={handleTablistFocusIn}
+            onKeyDown={handleTablistKeyDown}
+            {...({ focusgroup: "tablist nomemory" } as Record<string, string>)}
+          >
+            <button
+              ref={audioTabRef}
+              type="button"
+              role="tab"
+              id={audioTabId}
+              aria-selected={effectiveMainTab === "audio"}
+              tabIndex={
+                supportsFocusGroup
+                  ? undefined
+                  : effectiveMainTab === "audio"
+                  ? 0
+                  : -1
+              }
+              onClick={() => setActiveMainTab("audio")}
+              {...(effectiveMainTab === "audio"
+                ? ({ focusgroupstart: "" } as Record<string, string>)
+                : {})}
+            >
+              <Sliders size={13} aria-hidden="true" />
+              <span>{t.tabs.audioTab}</span>
+            </button>
+            <button
+              ref={aiTabRef}
+              type="button"
+              role="tab"
+              id={aiTabId}
+              aria-selected={effectiveMainTab === "ai"}
+              tabIndex={
+                supportsFocusGroup
+                  ? undefined
+                  : effectiveMainTab === "ai"
+                  ? 0
+                  : -1
+              }
+              onClick={() => setActiveMainTab("ai")}
+              {...(effectiveMainTab === "ai"
+                ? ({ focusgroupstart: "" } as Record<string, string>)
+                : {})}
+            >
+              <Sparkles size={13} aria-hidden="true" />
+              <span>{t.tabs.aiTab}</span>
+              {(dictRecording || dictProcessing || replayProcessing) && (
+                <span
+                  className={`tab-live-dot ${
+                    dictRecording ? "is-rec" : "is-proc"
+                  }`}
+                  aria-hidden="true"
+                />
+              )}
+            </button>
+          </div>
+        )}
+
+        <div className="tab-panels-host">
+          <div
+            ref={audioPanelRef}
+            role={aiReady ? "tabpanel" : undefined}
+            aria-labelledby={aiReady ? audioTabId : undefined}
+            {...(aiReady && effectiveMainTab !== "audio"
+              ? ({ hidden: "until-found" } as Record<string, string>)
+              : {})}
+          >
+            <div className="tabpanel-stack">
         {/* Primary Noise Cancellation Switch, Mic Mute & Live Meters */}
         <section
           className={`card hero-card ${micMuted ? "is-muted" : ""}`}
@@ -2485,6 +2778,22 @@ export function App() {
                 </div>
               )}
             </div>
+
+            <div className="tuning-reset-footer">
+              <button
+                type="button"
+                className="shortcut-record-btn tuning-reset-btn"
+                disabled={!isTuningModified}
+                onClick={() => void handleResetTuningDefaults()}
+              >
+                <RotateCcw size={12} aria-hidden="true" />
+                <span>
+                  {isTuningModified
+                    ? t.tuning.resetDefaultsBtn
+                    : t.tuning.alreadyDefaultBtn}
+                </span>
+              </button>
+            </div>
           </div>
         </details>
 
@@ -2633,8 +2942,80 @@ export function App() {
                 ))}
               </select>
             </div>
+
+            {aiReady && (
+              <AiSoundDiagnosisBox
+                streamRunning={telemetry?.stream_running ?? false}
+                currentParams={{
+                  input_gain_db: gainDb,
+                  atten_lim_db: attenDb,
+                  hpf_enabled: hpfEnabled,
+                  agc_enabled: agcEnabled,
+                  vad_gate_enabled: vadGateEnabled,
+                  vad_threshold_db: vadThreshDb,
+                }}
+                t={t}
+                onApplyRecommended={async (rec) => {
+                  await handleParamChange(
+                    rec.atten_lim_db,
+                    rec.atten_lim_db >= 99 ? 0.015 : 0.0,
+                    rec.input_gain_db,
+                    rec.vad_gate_enabled,
+                    rec.vad_threshold_db,
+                    rec.hpf_enabled,
+                    rec.agc_enabled,
+                    aecEnabled
+                  );
+                }}
+              />
+            )}
           </div>
         </details>
+            </div>
+          </div>
+
+          {aiReady && aiCfg && (
+            <div
+              ref={aiPanelRef}
+              role="tabpanel"
+              aria-labelledby={aiTabId}
+              {...(effectiveMainTab !== "ai"
+                ? ({ hidden: "until-found" } as Record<string, string>)
+                : {})}
+            >
+              <AiAssistTab
+                ai={aiCfg}
+                streamRunning={telemetry?.stream_running ?? false}
+                dictRecording={dictRecording}
+                dictProcessing={dictProcessing}
+                dictMutedVirtual={dictMutedVirtual}
+                replayProcessing={replayProcessing}
+                shortcutLabel={
+                  config?.shortcut_toggle_dictation
+                    ? formatShortcutLabel(
+                        config.shortcut_toggle_dictation,
+                        isMac,
+                        t.settings.unassigned
+                      )
+                    : null
+                }
+                replayShortcutLabel={
+                  config?.shortcut_summarize_replay
+                    ? formatShortcutLabel(
+                        config.shortcut_summarize_replay,
+                        isMac,
+                        t.settings.unassigned
+                      )
+                    : null
+                }
+                t={t}
+                onConfigUpdated={setConfig}
+                onOpenAiSettings={openAiSettingsModal}
+                onOpenShortcutsSettings={openSettingsDialog}
+              />
+            </div>
+          )}
+        </div>
       </main>
 
       <footer className="footer-bar">
@@ -2647,6 +3028,7 @@ export function App() {
           {t.footer.quitBtn}
         </button>
       </footer>
+      </div>
 
       {/* Native Modal Settings Dialog (<dialog> with light-dismiss & top-layer transitions) */}
       <dialog
@@ -2660,7 +3042,7 @@ export function App() {
         <div className="settings-dialog-panel">
           <div className="settings-dialog-header">
             <div className="settings-header-start">
-              {settingsView === "release_notes" && (
+              {settingsView !== "main" && (
                 <button
                   ref={releaseNotesBackRef}
                   type="button"
@@ -2676,6 +3058,11 @@ export function App() {
                   <>
                     <FileText size={14} aria-hidden="true" />
                     <span>{t.settings.releaseNotesTitle}</span>
+                  </>
+                ) : settingsView === "ai_settings" ? (
+                  <>
+                    <Sparkles size={14} aria-hidden="true" />
+                    <span>{t.settings.ai.subscreenTitle}</span>
                   </>
                 ) : (
                   <>
@@ -2752,6 +3139,14 @@ export function App() {
                 );
               })}
             </div>
+          ) : settingsView === "ai_settings" && aiCfg ? (
+            <AiSettingsPanel
+              ai={aiCfg}
+              keyStatus={aiKeyStatus}
+              t={t}
+              onConfigUpdated={setConfig}
+              onKeyStatusUpdated={setAiKeyStatus}
+            />
           ) : (
             <div className="settings-dialog-body">
             <div className="settings-group">
@@ -2853,6 +3248,38 @@ export function App() {
                   {autostartError}
                 </div>
               )}
+
+              {/* Single-row Opt-in AI Assist Entry */}
+              <div className="settings-toggle-row ai-entry-row">
+                <div className="settings-toggle-copy">
+                  <span className="settings-toggle-title ai-entry-title">
+                    <Sparkles size={13} aria-hidden="true" />
+                    <span>{t.settings.ai.entryTitle}</span>
+                  </span>
+                  <span
+                    className={`field-hint ${aiReady ? "ai-status-ready" : ""}`}
+                  >
+                    {!aiCfg?.enabled
+                      ? t.settings.ai.statusOff
+                      : aiHasKeyOrCustom
+                      ? t.settings.ai.statusReady(aiProviderLabel)
+                      : t.settings.ai.statusNeedsKey(aiProviderLabel)}
+                  </span>
+                </div>
+                <button
+                  ref={aiSettingsTriggerRef}
+                  type="button"
+                  className="shortcut-record-btn"
+                  onClick={openAiSettingsView}
+                >
+                  <span>{t.settings.ai.openBtn}</span>
+                  <span className="visually-hidden">
+                    {" "}
+                    ({t.settings.ai.entryTitle})
+                  </span>
+                  <ArrowRight size={12} aria-hidden="true" />
+                </button>
+              </div>
             </div>
 
             <div className="settings-group">
@@ -2957,6 +3384,175 @@ export function App() {
                   )}
                 </div>
               </div>
+
+              {aiCfg?.enabled && (
+                <>
+                  <div className="shortcut-row">
+                    <div className="shortcut-copy">
+                      <span className="shortcut-title">
+                        {t.settings.shortcutToggleDictation}
+                      </span>
+                      <kbd
+                        className={`shortcut-kbd ${
+                          config?.shortcut_toggle_dictation ? "" : "is-empty"
+                        }`}
+                      >
+                        {formatShortcutLabel(
+                          config?.shortcut_toggle_dictation,
+                          isMac,
+                          t.settings.unassigned
+                        )}
+                      </kbd>
+                    </div>
+                    <div className="shortcut-actions">
+                      <button
+                        type="button"
+                        className={`shortcut-record-btn ${
+                          recordingAction === "toggle_dictation"
+                            ? "is-recording"
+                            : ""
+                        }`}
+                        aria-pressed={recordingAction === "toggle_dictation"}
+                        onClick={() =>
+                          void startShortcutRecording("toggle_dictation")
+                        }
+                      >
+                        <Keyboard size={12} aria-hidden="true" />
+                        <span>
+                          {recordingAction === "toggle_dictation"
+                            ? t.settings.recordingPrompt
+                            : t.settings.recordBtn}
+                        </span>
+                        <span className="visually-hidden">
+                          {t.settings.recordDictationContext}
+                        </span>
+                      </button>
+                      {config?.shortcut_toggle_dictation && (
+                        <button
+                          type="button"
+                          className="icon-btn shortcut-clear-btn"
+                          onClick={() =>
+                            void handleClearShortcut("toggle_dictation")
+                          }
+                          aria-label={t.settings.clearDictationAria}
+                        >
+                          <X size={12} aria-hidden="true" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="shortcut-row">
+                    <div className="shortcut-copy">
+                      <span className="shortcut-title">
+                        {t.settings.shortcutCancelDictation}
+                      </span>
+                      <kbd
+                        className={`shortcut-kbd ${
+                          config?.shortcut_cancel_dictation ? "" : "is-empty"
+                        }`}
+                      >
+                        {formatShortcutLabel(
+                          config?.shortcut_cancel_dictation,
+                          isMac,
+                          t.settings.unassigned
+                        )}
+                      </kbd>
+                    </div>
+                    <div className="shortcut-actions">
+                      <button
+                        type="button"
+                        className={`shortcut-record-btn ${
+                          recordingAction === "cancel_dictation"
+                            ? "is-recording"
+                            : ""
+                        }`}
+                        aria-pressed={recordingAction === "cancel_dictation"}
+                        onClick={() =>
+                          void startShortcutRecording("cancel_dictation")
+                        }
+                      >
+                        <Keyboard size={12} aria-hidden="true" />
+                        <span>
+                          {recordingAction === "cancel_dictation"
+                            ? t.settings.recordingPrompt
+                            : t.settings.recordBtn}
+                        </span>
+                        <span className="visually-hidden">
+                          {t.settings.recordCancelDictContext}
+                        </span>
+                      </button>
+                      {config?.shortcut_cancel_dictation && (
+                        <button
+                          type="button"
+                          className="icon-btn shortcut-clear-btn"
+                          onClick={() =>
+                            void handleClearShortcut("cancel_dictation")
+                          }
+                          aria-label={t.settings.clearCancelDictAria}
+                        >
+                          <X size={12} aria-hidden="true" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="shortcut-row">
+                    <div className="shortcut-copy">
+                      <span className="shortcut-title">
+                        {t.settings.shortcutSummarizeReplay}
+                      </span>
+                      <kbd
+                        className={`shortcut-kbd ${
+                          config?.shortcut_summarize_replay ? "" : "is-empty"
+                        }`}
+                      >
+                        {formatShortcutLabel(
+                          config?.shortcut_summarize_replay,
+                          isMac,
+                          t.settings.unassigned
+                        )}
+                      </kbd>
+                    </div>
+                    <div className="shortcut-actions">
+                      <button
+                        type="button"
+                        className={`shortcut-record-btn ${
+                          recordingAction === "summarize_replay"
+                            ? "is-recording"
+                            : ""
+                        }`}
+                        aria-pressed={recordingAction === "summarize_replay"}
+                        onClick={() =>
+                          void startShortcutRecording("summarize_replay")
+                        }
+                      >
+                        <Keyboard size={12} aria-hidden="true" />
+                        <span>
+                          {recordingAction === "summarize_replay"
+                            ? t.settings.recordingPrompt
+                            : t.settings.recordBtn}
+                        </span>
+                        <span className="visually-hidden">
+                          {t.settings.recordSummarizeReplayContext}
+                        </span>
+                      </button>
+                      {config?.shortcut_summarize_replay && (
+                        <button
+                          type="button"
+                          className="icon-btn shortcut-clear-btn"
+                          onClick={() =>
+                            void handleClearShortcut("summarize_replay")
+                          }
+                          aria-label={t.settings.clearSummarizeReplayAria}
+                        >
+                          <X size={12} aria-hidden="true" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </>
+              )}
 
               <div className="settings-toggle-row">
                 <div className="settings-toggle-copy">

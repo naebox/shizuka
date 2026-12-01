@@ -11,6 +11,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::ai::capture::{AiCaptureHandle, AiCaptureSharedState, AiRtFrame};
 use crate::audio::aec::AecRefSink;
 use crate::audio::devices::{
     default_physical_input_name, default_physical_output_name, device_name, find_input_device,
@@ -35,6 +36,31 @@ fn store_f32(atom: &AtomicU32, val: f32) {
 #[inline]
 fn load_f32(atom: &AtomicU32) -> f32 {
     f32::from_bits(atom.load(Ordering::Relaxed))
+}
+
+#[inline]
+fn is_frame_near_silent(frame: &[f32]) -> bool {
+    let mut peak = 0.0f32;
+    for &s in frame {
+        let a = s.abs();
+        if a > peak {
+            peak = a;
+        }
+    }
+    peak < 3e-4 // < -70 dBFS — inaudible digital silence, safe for zero-click cushion refill
+}
+
+#[inline]
+fn push_stack_silence<P: Producer<Item = f32>>(prod: &mut P, mut samples: usize) {
+    const ZEROS: [f32; DFN_HOP_SIZE] = [0.0f32; DFN_HOP_SIZE];
+    while samples > 0 {
+        let chunk = samples.min(DFN_HOP_SIZE);
+        let pushed = prod.push_slice(&ZEROS[..chunk]);
+        if pushed == 0 {
+            break;
+        }
+        samples -= pushed;
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -120,12 +146,23 @@ pub struct AudioTelemetry {
     pub drift_ppm: f32,
     pub latency_ms: f32,
     pub cpu_load_pct: f32,
+    pub ai_diag_capturing: bool,
+    pub ai_diag_progress_pct: u8,
+    pub ai_dict_recording: bool,
+    pub ai_dict_processing: bool,
+    pub ai_dict_elapsed_ds: u32,
+    pub ai_dict_muted_virtual: bool,
+    pub ai_replay_buffer_minutes: u8,
+    pub ai_replay_buffered_sec: u32,
+    pub ai_replay_processing: bool,
     pub status: EngineDeviceStatus,
 }
 
 pub struct SharedAudioState {
     pub nc_enabled: AtomicBool,
     pub mic_muted: AtomicBool,
+    pub dictation_mute_virtual: AtomicBool,
+    pub replay_loopback_wanted: AtomicBool,
     pub model_variant_u8: AtomicU8,
     pub atten_lim_bits: AtomicU32,
     pub pf_beta_bits: AtomicU32,
@@ -144,6 +181,7 @@ pub struct SharedAudioState {
     pub clip_count: AtomicU64,
     pub config_revision: Arc<AtomicU64>,
     pub speaker: Arc<SpeakerSharedState>,
+    pub ai_capture: Arc<AiCaptureSharedState>,
     pub live_monitor_enabled: AtomicBool,
     pub monitor_clean: AtomicBool,
     pub monitor_volume_bits: AtomicU32,
@@ -192,10 +230,15 @@ impl SharedAudioState {
         cfg: &AppConfig,
         config_revision: Arc<AtomicU64>,
         speaker: Arc<SpeakerSharedState>,
+        ai_capture: Arc<AiCaptureSharedState>,
     ) -> Self {
         Self {
             nc_enabled: AtomicBool::new(cfg.nc_enabled),
             mic_muted: AtomicBool::new(false),
+            dictation_mute_virtual: AtomicBool::new(false),
+            replay_loopback_wanted: AtomicBool::new(
+                cfg.ai.enabled && cfg.ai.replay_buffer_minutes > 0,
+            ),
             model_variant_u8: AtomicU8::new(variant_to_u8(cfg.model_variant)),
             atten_lim_bits: AtomicU32::new(cfg.atten_lim_db.to_bits()),
             pf_beta_bits: AtomicU32::new(cfg.post_filter_beta.to_bits()),
@@ -214,6 +257,7 @@ impl SharedAudioState {
             clip_count: AtomicU64::new(0),
             config_revision,
             speaker,
+            ai_capture,
             live_monitor_enabled: AtomicBool::new(false),
             monitor_clean: AtomicBool::new(true),
             monitor_volume_bits: AtomicU32::new(cfg.monitor_volume.clamp(0.0, 1.0).to_bits()),
@@ -279,7 +323,8 @@ impl SharedAudioState {
         let out_db = load_f32(&self.output_rms_db_bits);
         let nc_enabled = self.nc_enabled.load(Ordering::Relaxed);
         let mic_muted = self.mic_muted.load(Ordering::Relaxed);
-        let reduced = if nc_enabled && !mic_muted {
+        let dict_muted_virt = self.dictation_mute_virtual.load(Ordering::Relaxed);
+        let reduced = if nc_enabled && !mic_muted && !dict_muted_virt {
             (in_db - out_db).max(0.0)
         } else {
             0.0
@@ -329,6 +374,21 @@ impl SharedAudioState {
             drift_ppm: load_f32(&self.drift_ppm_bits),
             latency_ms: load_f32(&self.latency_ms_bits),
             cpu_load_pct,
+            ai_diag_capturing: self.ai_capture.diag_capturing.load(Ordering::Relaxed),
+            ai_diag_progress_pct: self.ai_capture.diag_progress_pct.load(Ordering::Relaxed),
+            ai_dict_recording: self.ai_capture.dict_recording.load(Ordering::Relaxed),
+            ai_dict_processing: self.ai_capture.dict_processing.load(Ordering::Relaxed),
+            ai_dict_elapsed_ds: self.ai_capture.dict_elapsed_ds.load(Ordering::Relaxed),
+            ai_dict_muted_virtual: dict_muted_virt,
+            ai_replay_buffer_minutes: self
+                .ai_capture
+                .replay_buffer_minutes
+                .load(Ordering::Relaxed),
+            ai_replay_buffered_sec: self
+                .ai_capture
+                .replay_buffered_sec
+                .load(Ordering::Relaxed),
+            ai_replay_processing: self.ai_capture.replay_processing.load(Ordering::Relaxed),
             status,
         }
     }
@@ -365,6 +425,10 @@ enum EngineCommand {
         enabled: bool,
         reference_device: Option<String>,
     },
+    SetReplayLoopback {
+        wanted: bool,
+        reference_device: Option<String>,
+    },
     StreamError {
         generation: u64,
         kind: StreamKind,
@@ -377,6 +441,7 @@ pub struct AudioEngineHandle {
     cmd_tx: mpsc::Sender<EngineCommand>,
     pub shared: Arc<SharedAudioState>,
     pub speaker: SpeakerHandle,
+    pub ai_capture: AiCaptureHandle,
 }
 
 struct MonitorSink {
@@ -393,6 +458,7 @@ struct RunningPipeline {
     mon_tx: mpsc::Sender<Option<MonitorSink>>,
     aec_tx: mpsc::Sender<Option<AecRefSink>>,
     speaker: SpeakerHandle,
+    ai_capture: AiCaptureHandle,
     active_input_name: String,
     _input_stream: Stream,
     _virtual_output_stream: Option<Stream>,
@@ -409,6 +475,7 @@ impl RunningPipeline {
         let _ = self.mon_tx.send(None);
         let _ = self.aec_tx.send(None);
         self.speaker.attach_consumer(None);
+        self.ai_capture.attach_consumer(None);
         self.stop_flag.store(true, Ordering::SeqCst);
         if let Some(jh) = self.worker_join.take() {
             jh.thread().unpark();
@@ -469,15 +536,21 @@ impl AudioEngineHandle {
             config_saver,
             Arc::clone(&config_rev),
         );
+        let ai_capture = AiCaptureHandle::spawn();
+        if init_cfg.ai.enabled && init_cfg.ai.replay_buffer_minutes > 0 {
+            ai_capture.set_replay_buffer_minutes(init_cfg.ai.replay_buffer_minutes);
+        }
         let shared = Arc::new(SharedAudioState::from_config_with_speaker(
             &init_cfg,
             config_rev,
             Arc::clone(&speaker.shared),
+            Arc::clone(&ai_capture.shared),
         ));
         let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCommand>();
 
         let shared_ctrl = Arc::clone(&shared);
         let speaker_ctrl = speaker.clone();
+        let ai_capture_ctrl = ai_capture.clone();
         let ctrl_tx = cmd_tx.clone();
 
         thread::Builder::new()
@@ -488,6 +561,7 @@ impl AudioEngineHandle {
                     ctrl_tx,
                     shared_ctrl,
                     speaker_ctrl,
+                    ai_capture_ctrl,
                     config,
                     init_cfg,
                 );
@@ -498,6 +572,7 @@ impl AudioEngineHandle {
             cmd_tx,
             shared,
             speaker,
+            ai_capture,
         }
     }
 
@@ -534,6 +609,7 @@ impl AudioEngineHandle {
             ack_rx.recv_timeout(timeout).is_ok()
         };
         self.speaker.shutdown(Duration::from_millis(800));
+        self.ai_capture.shutdown(Duration::from_millis(400));
         ok
     }
 
@@ -572,6 +648,16 @@ impl AudioEngineHandle {
         self.shared.aec_enabled.store(enabled, Ordering::Relaxed);
         let _ = self.cmd_tx.send(EngineCommand::SetAecConfig {
             enabled,
+            reference_device,
+        });
+    }
+
+    pub fn set_replay_loopback(&self, wanted: bool, reference_device: Option<String>) {
+        self.shared
+            .replay_loopback_wanted
+            .store(wanted, Ordering::Relaxed);
+        let _ = self.cmd_tx.send(EngineCommand::SetReplayLoopback {
+            wanted,
             reference_device,
         });
     }
@@ -692,6 +778,7 @@ fn audio_control_loop(
     cmd_tx: mpsc::Sender<EngineCommand>,
     shared: Arc<SharedAudioState>,
     speaker: SpeakerHandle,
+    ai_capture: AiCaptureHandle,
     config: Arc<Mutex<AppConfig>>,
     init_cfg: AppConfig,
 ) {
@@ -785,7 +872,8 @@ fn audio_control_loop(
                              main_pipe: &Option<RunningPipeline>,
                              aec_loop_pipe: &mut Option<LoopbackPipeline>| {
         let want_aec = shared.aec_enabled.load(Ordering::Relaxed);
-        let should_open = want_running && main_pipe.is_some() && want_aec && !want_mon;
+        let want_replay = shared.replay_loopback_wanted.load(Ordering::Relaxed);
+        let should_open = want_running && main_pipe.is_some() && (want_aec || want_replay) && !want_mon;
 
         if !should_open {
             if aec_loop_pipe.is_some() {
@@ -848,7 +936,7 @@ fn audio_control_loop(
                     store_f32(&shared.aec_erle_db_bits, 0.0);
                     if let Ok(mut st) = shared.status.lock() {
                         st.active_aec_ref_name = None;
-                        if wd.aec_reattach_attempt == 0 {
+                        if want_aec && wd.aec_reattach_attempt == 0 {
                             st.last_error = Some(format!("{:#}", e));
                             st.last_error_source = Some(ErrorSource::Aec);
                         }
@@ -889,6 +977,7 @@ fn audio_control_loop(
         match build_main_pipeline(
             &shared,
             &speaker,
+            &ai_capture,
             &config,
             &cmd_tx,
             current_gen,
@@ -1177,6 +1266,31 @@ fn audio_control_loop(
                         &mut aec_loop_pipe,
                     );
                 }
+                EngineCommand::SetReplayLoopback {
+                    wanted,
+                    reference_device,
+                } => {
+                    let ref_changed =
+                        reference_device.is_some() && cur_aec_ref_dev != reference_device;
+                    if reference_device.is_some() {
+                        cur_aec_ref_dev = reference_device;
+                    }
+                    shared
+                        .replay_loopback_wanted
+                        .store(wanted, Ordering::Relaxed);
+                    wd.aec_reattach_attempt = 0;
+                    wd.next_aec_reattach_at = None;
+                    sync_aec_loopback(
+                        ref_changed,
+                        want_running,
+                        want_mon,
+                        cur_aec_ref_dev.clone(),
+                        &mut aec_gen,
+                        &mut wd,
+                        &main_pipe,
+                        &mut aec_loop_pipe,
+                    );
+                }
                 EngineCommand::StreamError {
                     generation,
                     kind,
@@ -1436,9 +1550,11 @@ fn audio_control_loop(
                         }
                     }
 
-                    // 2b. Follow OS default speaker changes (~every 2s) when AEC is ON in auto mode,
-                    //     or retry reattaching an unplugged AEC speaker without disturbing the microphone.
-                    if shared.aec_enabled.load(Ordering::Relaxed) && !want_mon {
+                    // 2b. Follow OS default speaker changes (~every 2s) when AEC or AI Replay Loopback is ON in auto mode,
+                    //     or retry reattaching an unplugged speaker without disturbing the microphone.
+                    let want_loopback = shared.aec_enabled.load(Ordering::Relaxed)
+                        || shared.replay_loopback_wanted.load(Ordering::Relaxed);
+                    if want_loopback && !want_mon {
                         if cur_aec_ref_dev.is_none()
                             && aec_loop_pipe.is_some()
                             && watchdog_ticks.is_multiple_of(4)
@@ -1674,6 +1790,7 @@ fn build_live_monitor_stream(
 fn build_main_pipeline(
     shared: &Arc<SharedAudioState>,
     speaker: &SpeakerHandle,
+    ai_capture: &AiCaptureHandle,
     config: &Arc<Mutex<AppConfig>>,
     cmd_tx: &mpsc::Sender<EngineCommand>,
     generation: u64,
@@ -1840,6 +1957,11 @@ fn build_main_pipeline(
     speaker.attach_consumer(Some(spk_cons));
     let spk_worker = speaker.clone();
 
+    let ai_rb = HeapRb::<AiRtFrame>::new(256);
+    let (mut ai_prod, ai_cons) = ai_rb.split();
+    ai_capture.attach_consumer(Some(ai_cons));
+    let ai_worker = ai_capture.clone();
+
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stop_worker = Arc::clone(&stop_flag);
     let shared_worker = Arc::clone(shared);
@@ -1887,6 +2009,12 @@ fn build_main_pipeline(
             let mut frame_48k_pre_gate = [0.0f32; DFN_HOP_SIZE];
             let mut frame_16k_spk = [0.0f32; SPEAKER_FRAME_SAMPLES_16K];
             let mut spk_downsampler = Downsampler48kTo16k::new();
+            let mut frame_16k_ai_raw = [0.0f32; SPEAKER_FRAME_SAMPLES_16K];
+            let mut frame_16k_ai_enh = [0.0f32; SPEAKER_FRAME_SAMPLES_16K];
+            let mut frame_16k_ai_ref = [0.0f32; SPEAKER_FRAME_SAMPLES_16K];
+            let mut ai_raw_downsampler = Downsampler48kTo16k::new();
+            let mut ai_enh_downsampler = Downsampler48kTo16k::new();
+            let mut ai_ref_downsampler = Downsampler48kTo16k::new();
             let mut frame_48k_raw = [0.0f32; DFN_HOP_SIZE];
             let mut frame_48k_enh = [0.0f32; DFN_HOP_SIZE];
             let mut frame_48k_out = [0.0f32; DFN_HOP_SIZE];
@@ -1900,6 +2028,9 @@ fn build_main_pipeline(
             let mut smooth_proc_us: f32 = 0.0;
             let mut clip_hold_frames: u32 = 0;
             let mut spk_unpark_counter: u8 = 0;
+            let mut ai_unpark_counter: u8 = 0;
+            let mut out_recovering_low = false;
+            let mut mon_recovering_low = false;
 
             let mut mon_clean_mix = if shared_worker.monitor_clean.load(Ordering::Relaxed) {
                 1.0f32
@@ -1940,6 +2071,7 @@ fn build_main_pipeline(
                     // Drain any live-monitor or AEC speaker-reference attach/detach updates without blocking
                     while let Ok(next_sink) = mon_rx.try_recv() {
                         mon_sink_opt = next_sink;
+                        mon_recovering_low = false;
                     }
                     while let Ok(next_aec) = aec_rx.try_recv() {
                         aec_sink_opt = next_aec;
@@ -1952,8 +2084,10 @@ fn build_main_pipeline(
                     let spk_capture = spk_worker.shared.should_capture_frames(nc_en);
                     let spk_engaged = spk_worker.shared.is_gate_engaged(nc_en);
                     let spk_allowed = spk_worker.shared.speaker_pass.load(Ordering::Relaxed);
+                    let virt_muted = shared_worker.mic_muted.load(Ordering::Relaxed)
+                        || shared_worker.dictation_mute_virtual.load(Ordering::Relaxed);
                     processor.set_enabled(nc_en);
-                    processor.set_mic_muted(shared_worker.mic_muted.load(Ordering::Relaxed));
+                    processor.set_mic_muted(virt_muted);
                     processor.set_hpf_enabled(shared_worker.hpf_enabled.load(Ordering::Relaxed));
                     processor.set_agc_enabled(shared_worker.agc_enabled.load(Ordering::Relaxed));
                     processor.set_aec_enabled(want_aec);
@@ -1979,20 +2113,25 @@ fn build_main_pipeline(
                         continue;
                     }
 
-                    let has_aec_ref = if want_aec && !mon_active {
+                    let want_ai_tap = ai_worker.shared.want_capture.load(Ordering::Relaxed);
+                    let pulled_loopback = if (want_aec || want_ai_tap) && !mon_active {
                         if let Some(ref mut aec_sink) = aec_sink_opt {
                             let _ = aec_sink.pull_frame_48k(&mut frame_48k_ref);
                             true
                         } else {
+                            frame_48k_ref.fill(0.0);
                             false
                         }
                     } else {
                         if let Some(ref mut aec_sink) = aec_sink_opt {
                             aec_sink.discard_backlog();
                         }
+                        frame_48k_ref.fill(0.0);
                         false
                     };
-                    let aec_ref_slice = if has_aec_ref {
+                    // Keep AEC filter strictly bypassed during headset/earphone calls (`!want_aec`)
+                    // even when loopback is active to feed remote speaker audio into AI Replay.
+                    let aec_ref_slice = if want_aec && pulled_loopback {
                         Some(&frame_48k_ref[..])
                     } else {
                         None
@@ -2032,6 +2171,30 @@ fn build_main_pipeline(
                     } else {
                         spk_unpark_counter = 0;
                     }
+                    if want_ai_tap {
+                        ai_raw_downsampler.process_frame(&frame_48k_raw, &mut frame_16k_ai_raw);
+                        ai_enh_downsampler.process_frame(&frame_48k_enh, &mut frame_16k_ai_enh);
+                        ai_ref_downsampler.process_frame(&frame_48k_ref, &mut frame_16k_ai_ref);
+                        if ai_prod
+                            .try_push(AiRtFrame {
+                                raw_16k: frame_16k_ai_raw,
+                                enh_16k: frame_16k_ai_enh,
+                                ref_16k: frame_16k_ai_ref,
+                                speech_active: res.speech_active_now,
+                                clipped: res.clipped,
+                                lsnr_db: res.lsnr_db,
+                            })
+                            .is_ok()
+                        {
+                            ai_unpark_counter = ai_unpark_counter.wrapping_add(1);
+                            if ai_unpark_counter >= 8 {
+                                ai_unpark_counter = 0;
+                                ai_worker.notify_frames_ready();
+                            }
+                        }
+                    } else {
+                        ai_unpark_counter = 0;
+                    }
                     if res.dfn_error {
                         shared_worker
                             .dfn_error_count
@@ -2070,22 +2233,71 @@ fn build_main_pipeline(
 
                     // Push to Virtual Microphone Output with PI Clock Drift Compensation
                     if let Some(out_prod) = &mut out_prod_opt {
+                        let out_silent = !res.vad_speaking && is_frame_near_silent(&frame_48k_out);
                         let in_as_out =
                             ((obs_in as u64 * sr_out as u64) / (sr_in.max(1) as u64)) as usize;
                         let dynamic_floor = (in_as_out + obs_out as usize + (sr_out as usize / 200))
                             .min((sr_out as usize * 120) / 1000);
                         if dynamic_floor > target_out_frames {
                             target_out_frames = dynamic_floor;
-                            drift_ctrl.set_target_samples(target_out_frames);
+                            if out_silent {
+                                let cur_occ = out_prod.occupied_len();
+                                if cur_occ < target_out_frames {
+                                    push_stack_silence(
+                                        out_prod,
+                                        (target_out_frames - cur_occ)
+                                            .min((sr_out as usize * 90) / 1000),
+                                    );
+                                }
+                                drift_ctrl.sync_target_samples(target_out_frames);
+                            } else {
+                                drift_ctrl.set_target_samples(target_out_frames);
+                            }
                         }
 
                         let occ = out_prod.occupied_len();
                         let cap = out_prod.capacity().get();
-                        let excess_silence_thresh = target_out_frames + (sr_out as usize * 35) / 1000;
+                        let starved_thresh = ((sr_out as usize) * 5) / 1000;
+                        let recovered_thresh = (target_out_frames * 3) / 4;
+                        let excess_silence_thresh =
+                            target_out_frames + (sr_out as usize * 35) / 1000;
+
+                        if occ <= starved_thresh {
+                            out_recovering_low = true;
+                        } else if occ >= recovered_thresh {
+                            out_recovering_low = false;
+                        }
 
                         // Drop redundant silent frames if an OS/CPU stall caused >35ms excess queue buildup,
                         // restoring crisp 30ms latency immediately between words without any audible click!
-                        if !res.vad_speaking && occ > excess_silence_thresh {
+                        if out_silent && occ > excess_silence_thresh {
+                            out_recovering_low = false;
+                            drift_ctrl.damp_transient();
+                        } else if out_recovering_low && out_silent {
+                            // Symmetric zero-allocation silent cushion refill: if an OS scheduling stall
+                            // drained the buffer, restore `target_out_frames` in a single 10ms tick without
+                            // winding up `DriftController` to +1500 ppm or suffering recurring underruns.
+                            match out_resampler.process(&frame_48k_out, 1.0) {
+                                Ok(resampled_out) => {
+                                    let pushed = out_prod.push_slice(resampled_out);
+                                    if pushed < resampled_out.len() {
+                                        shared_worker.output_drop_count.fetch_add(
+                                            (resampled_out.len() - pushed) as u64,
+                                            Ordering::Relaxed,
+                                        );
+                                    }
+                                }
+                                Err(_) => {
+                                    shared_worker
+                                        .resampler_error_count
+                                        .fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            let after_occ = out_prod.occupied_len();
+                            if after_occ < target_out_frames {
+                                push_stack_silence(out_prod, target_out_frames - after_occ);
+                            }
+                            out_recovering_low = false;
                             drift_ctrl.damp_transient();
                         } else {
                             let rel_ratio = if occ > cap * 3 / 4 {
@@ -2094,9 +2306,9 @@ fn build_main_pipeline(
                             } else if occ > target_out_frames + (sr_out as usize * 55) / 1000 {
                                 drift_ctrl.damp_transient();
                                 0.975 // Fast drain of transient stall backlog (~25ms/s)
-                            } else if occ == 0 {
+                            } else if out_recovering_low {
                                 drift_ctrl.damp_transient();
-                                1.005 // Smoothly rebuild buffer occupancy while keeping learned drift lock
+                                1.010 // Rebuild cushion smoothly during continuous speech without PI windup
                             } else {
                                 drift_ctrl.update(occ)
                             };
@@ -2122,7 +2334,8 @@ fn build_main_pipeline(
                         store_f32(&shared_worker.drift_ppm_bits, drift_ctrl.drift_ppm());
                         let in_lat_ms =
                             (in_cons.occupied_len() as f32 / sr_in as f32) * 1000.0;
-                        let out_lat_ms = (occ as f32 / sr_out as f32) * 1000.0;
+                        let out_lat_ms =
+                            (out_prod.occupied_len() as f32 / sr_out as f32) * 1000.0;
                         store_f32(
                             &shared_worker.latency_ms_bits,
                             in_lat_ms + alg_latency_ms + out_lat_ms,
@@ -2162,16 +2375,36 @@ fn build_main_pipeline(
                         mon_clean_mix = target_mon_mix;
                         mon_gain = target_mon_gain;
 
+                        let mon_silent = !res.vad_speaking && is_frame_near_silent(&frame_48k_mon);
                         let occ = sink.prod.occupied_len();
                         let cap = sink.prod.capacity().get();
+                        let mon_starved = ((sink.sr_mon as usize) * 5) / 1000;
+                        let mon_recovered = (sink.target_frames * 3) / 4;
                         let mon_excess_silence =
                             sink.target_frames + (sink.sr_mon as usize * 18) / 1000;
                         let mon_hard_cap =
                             sink.target_frames + (sink.sr_mon as usize * 35) / 1000;
 
+                        if occ <= mon_starved {
+                            mon_recovering_low = true;
+                        } else if occ >= mon_recovered {
+                            mon_recovering_low = false;
+                        }
+
                         // Never allow Live Monitor queue to accumulate >35ms excess lag (prevents
                         // delayed speaker playback from re-entering the mic and echoing!)
-                        if (!res.vad_speaking && occ > mon_excess_silence) || occ > mon_hard_cap {
+                        if (mon_silent && occ > mon_excess_silence) || occ > mon_hard_cap {
+                            mon_recovering_low = false;
+                            sink.drift.damp_transient();
+                        } else if mon_recovering_low && mon_silent {
+                            if let Ok(mon_samples) = sink.resampler.process(&frame_48k_mon, 1.0) {
+                                let _ = sink.prod.push_slice(mon_samples);
+                            }
+                            let after_occ = sink.prod.occupied_len();
+                            if after_occ < sink.target_frames {
+                                push_stack_silence(&mut sink.prod, sink.target_frames - after_occ);
+                            }
+                            mon_recovering_low = false;
                             sink.drift.damp_transient();
                         } else {
                             let rel = if occ > cap * 3 / 4 {
@@ -2180,9 +2413,9 @@ fn build_main_pipeline(
                             } else if occ > mon_excess_silence {
                                 sink.drift.damp_transient();
                                 0.960 // Rapidly drain any transient monitor lag
-                            } else if occ == 0 {
+                            } else if mon_recovering_low {
                                 sink.drift.damp_transient();
-                                1.005
+                                1.010
                             } else {
                                 sink.drift.update(occ)
                             };
@@ -2254,24 +2487,8 @@ fn build_main_pipeline(
         })?
         .map_err(PipelineStartError::Other)?;
 
-    // Start virtual output stream AFTER neural network init so ring buffer never starves at startup
-    if let Some(virt_stream) = virtual_stream_opt.take() {
-        match virt_stream.play() {
-            Ok(()) => {
-                virtual_stream_opt = Some(virt_stream);
-            }
-            Err(e) => {
-                let label = actual_out_name
-                    .take()
-                    .unwrap_or_else(|| tr("仮想出力", "Virtual Output").to_string());
-                virtual_out_warning = Some(match i18n::current_locale() {
-                    Locale::Ja => format!("仮想出力「{}」の再生開始に失敗しました: {}", label, e),
-                    Locale::En => format!("Failed to start virtual output \"{}\": {}", label, e),
-                });
-            }
-        }
-    }
-
+    // Start physical microphone input stream FIRST so samples are immediately flowing into the
+    // DSP worker before the virtual output stream begins draining its 30ms pre-filled cushion.
     let worker_thread_handle = worker_guard
         .worker_join
         .as_ref()
@@ -2297,6 +2514,25 @@ fn build_main_pipeline(
             "Failed to start microphone input stream",
         ))
         .map_err(PipelineStartError::Other)?;
+
+    // Start virtual output stream AFTER both neural network init AND microphone stream startup
+    // so the 30ms silence prefill is never drained while WASAPI/CoreAudio spins up the mic.
+    if let Some(virt_stream) = virtual_stream_opt.take() {
+        match virt_stream.play() {
+            Ok(()) => {
+                virtual_stream_opt = Some(virt_stream);
+            }
+            Err(e) => {
+                let label = actual_out_name
+                    .take()
+                    .unwrap_or_else(|| tr("仮想出力", "Virtual Output").to_string());
+                virtual_out_warning = Some(match i18n::current_locale() {
+                    Locale::Ja => format!("仮想出力「{}」の再生開始に失敗しました: {}", label, e),
+                    Locale::En => format!("Failed to start virtual output \"{}\": {}", label, e),
+                });
+            }
+        }
+    }
 
     let virt_connected = virtual_stream_opt.is_some();
     shared.stream_running.store(true, Ordering::Relaxed);
@@ -2325,6 +2561,7 @@ fn build_main_pipeline(
         mon_tx,
         aec_tx,
         speaker: speaker.clone(),
+        ai_capture: ai_capture.clone(),
         active_input_name: actual_in_name,
         _input_stream: input_stream,
         _virtual_output_stream: virtual_stream_opt,

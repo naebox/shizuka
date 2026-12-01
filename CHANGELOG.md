@@ -6,6 +6,42 @@ Release history of key features, improvements, and bug fixes across **Shizuka** 
 
 ---
 
+## [0.8.0] (2026-12-01) — AI アシスト機能（音声入力・聞き逃し要約・サウンド診断）＆ 画面・音声安定性の改善 / Opt-in AI Assist (Voice Dictation, Replay Summary & Sound Check) & UI Refinements
+
+### 主な変更点
+- **完全オプトインの「AI アシスト連携」を追加（初期状態は完全ローカル・外部通信ゼロ）**
+  - 設定画面から有効化した時のみ利用でき、Google Gemini・OpenAI・Anthropic Claude・OpenAI 互換エンドポイント（Ollama 等のローカル LLM 含む）に対応しました。
+  - API キーは設定ファイルや診断コピーには一切含めず、Windows 資格情報マネージャー（macOS は所有者限定の専用保管庫）で安全に管理します。
+- **新機能「AI 音声入力」（通話中の独り言ミュート・出力スタイル切替・用語辞書）**
+  - ノイズ除去後のクリアな音声を使い、`標準`・`丁寧語`・`英語翻訳`・`カスタム` の出力スタイルで言い淀みを省いた自然な文章へ変換し、クリップボード保存やカーソル位置への自動ペーストを行えます。
+  - 録音中は通話相手への仮想マイク出力だけを自動で一時ミュートできるため、会議中でも相手に声を聞かれずに音声メモ・チャット下書きが可能です（グローバルショートカット・操作音対応）。
+- **新機能「聞き逃し要約・翻訳」（直近 1〜3 分のオンメモリ保持 ＆ フローティング小窓）**
+  - 保持時間（`1分` / `3分`）を有効にすると、自分の声とスピーカー側の相手音声をメモリ上だけに循環保持し（イヤホン通話時でもエコー除去をバイパスしたまま相手音声を取得）、ワンクリックまたはショートカットで直近の要点整理や外国語発話の翻訳を表示できます。
+  - オプションの「フローティング小窓で表示」を ON にすると、通話アプリや作業画面からフォーカスを奪わずに画面端へコンパクトな最前面カードを表示します。
+- **「マイクテスト」内に「AI サウンド診断（5秒録音）」を追加**
+  - 5秒間普段通りに話すだけで、音量バランスやノイズ感・クリッピング有無を分析し、現在のマイクに合う推奨設定をワンクリックで適用できます。
+- **タイポグラフィ刷新・画面揺れ防止・クロック同期補正の安定化**
+  - アプリ全体のフォントを `Inter Variable` + `Noto Sans JP Variable`（オフライン同梱）に刷新し、タイトルバーへのブランド表記追加やセレクトボックスの縦位置・ホイールスクロール性を改善しました。
+  - ライブ状態バッジの折り返しによる画面の上下揺れを解消し、ストリーム起動順の見直しと無音クッション即時補充により出力アンダーランやクロック同期補正の過飽和を防ぎました。
+
+### What's Changed
+- **Opt-In AI Assist Integration (100% Local & Zero Network Traffic by Default)**
+  - Unlocks optional AI tools only when explicitly enabled in Settings, supporting Google Gemini, OpenAI, Anthropic Claude, and custom OpenAI-compatible endpoints (including local Ollama / LM Studio models).
+  - Stores API keys securely in Windows Credential Manager (or an owner-only `0600` vault on macOS) and never writes keys to `settings.json` or copied diagnostics.
+- **New Feature: AI Voice Dictation with Call-Safe Solo Mute & Custom Vocabulary**
+  - Transcribes and refines denoised microphone audio in **Standard**, **Polite**, **English**, or **Custom** styles—removing spoken fillers and copying to the clipboard or auto-pasting at your cursor.
+  - Automatically mutes outgoing virtual-mic audio while dictating so you can draft notes or messages mid-call without other participants hearing you, complete with global hotkeys and subtle audio cues.
+- **New Feature: Instant 1–3 Min Replay Summary, Translation & Floating Card**
+  - Optionally buffers the last `1 min` or `3 min` of mic + remote speaker audio purely in RAM (capturing remote speaker audio even on headphones with Echo Cancellation bypassed) so you can summarize key points, catch missed questions, and translate foreign speech in one click or hotkey press.
+  - Includes an optional non-focus-stealing, always-on-top **Floating Summary Card** anchored cleanly at the screen corner.
+- **New Feature: 5-Second AI Sound Check in Mic Test**
+  - Speak naturally for 5 seconds inside **Mic Test** to analyze voice levels, room noise floor, and clipping headroom, then apply recommended tuning to your active mic profile in one click.
+- **Refined Typography, Layout Stability & Clock-Sync Cushion Recovery**
+  - Upgraded bundled offline typography to `Inter Variable` + `Noto Sans JP Variable`, restored the `Shizuka` titlebar wordmark, and improved `<select>` alignment and wheel scrolling.
+  - Locked live DSP status badges to single-line layout with stable scrollbars to eliminate UI jitter, and reordered stream startup with zero-allocation silent cushion refills to prevent output underruns and `+1500 ppm` drift saturation.
+
+---
+
 ## [0.7.1] (2026-11-27) — タイトルバーの一体化・画面表記の整理・macOS スクロール修正 / Unified Titlebar, Cleaner Labels & macOS Scroll Fix
 
 ### 主な変更点

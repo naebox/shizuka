@@ -87,10 +87,19 @@ impl DriftController {
         );
     }
 
+    /// Updates the target buffer level after the caller has already topped up the ring buffer
+    /// (e.g., zero-allocation silent prefill when raising dynamic block floor), avoiding any
+    /// synthetic proportional kick while preserving learned crystal-drift `integral_error`.
+    pub fn sync_target_samples(&mut self, target_samples: usize) {
+        self.target_samples = target_samples as f64;
+    }
+
     /// Damps transient error spikes (e.g., brief underrun) while keeping the learned oscillator
     /// drift `integral_error` intact so long-call clock lock does not have to reconverge from zero.
     pub fn damp_transient(&mut self) {
         self.smoothed_error *= 0.25;
+        let adjustment = -(self.kp * self.smoothed_error + self.ki * self.integral_error);
+        self.current_rel_ratio = (1.0 + adjustment).clamp(0.9985, 1.0015);
     }
 
     pub fn reset(&mut self) {
@@ -456,5 +465,24 @@ mod tests {
                 assert!(out_480.iter().all(|s| s.is_finite()));
             }
         }
+    }
+
+    #[test]
+    fn test_drift_damp_transient_and_sync_target_avoid_ppm_saturation() {
+        let sr_out = 48_000u32;
+        let mut ctrl = DriftController::new(1440, sr_out);
+
+        // Simulate a brief severe underrun spike followed by silent cushion refill + damp_transient
+        let _ = ctrl.update(0);
+        for _ in 0..8 {
+            ctrl.damp_transient();
+        }
+        ctrl.sync_target_samples(2160);
+        let _ = ctrl.update(2160);
+        assert!(
+            ctrl.drift_ppm().abs() < 30.0,
+            "Expected calm ppm (< 30 ppm) after cushion refill, got {:.1} ppm",
+            ctrl.drift_ppm()
+        );
     }
 }

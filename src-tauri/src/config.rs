@@ -20,6 +20,76 @@ pub enum ModelVariant {
     LowLatency,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiProvider {
+    #[default]
+    Gemini,
+    #[serde(rename = "openai")]
+    OpenAi,
+    Claude,
+    #[serde(rename = "custom_openai")]
+    CustomOpenAi,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DictationMode {
+    #[default]
+    Standard,
+    Polite,
+    English,
+    Custom,
+}
+
+/// Non-secret configuration for opt-in AI features stored in `settings.json`.
+/// API keys are NEVER stored here; they live exclusively in `crate::ai::credentials`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiSettings {
+    pub enabled: bool,
+    pub provider: AiProvider,
+    pub gemini_model: String,
+    pub openai_model: String,
+    pub claude_model: String,
+    pub custom_base_url: String,
+    pub custom_model: String,
+    pub custom_supports_audio_input: bool,
+    pub stt_base_url: String,
+    pub stt_model: String,
+    pub dictation_mode: DictationMode,
+    pub auto_paste: bool,
+    pub mute_virtual_during_dictation: bool,
+    pub floating_card_enabled: bool,
+    pub replay_buffer_minutes: u8,
+    pub dictionary_terms: String,
+    pub custom_prompt: String,
+}
+
+impl Default for AiSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: AiProvider::Gemini,
+            gemini_model: "gemini-4-hydrogen".to_string(),
+            openai_model: "gpt-audio-mini".to_string(),
+            claude_model: "claude-sonnet-5-5".to_string(),
+            custom_base_url: "http://localhost:11434/v1".to_string(),
+            custom_model: "qwen3.5:9b".to_string(),
+            custom_supports_audio_input: false,
+            stt_base_url: "https://api.openai.com/v1".to_string(),
+            stt_model: "gpt-transcribe".to_string(),
+            dictation_mode: DictationMode::Standard,
+            auto_paste: false,
+            mute_virtual_during_dictation: true,
+            floating_card_enabled: false,
+            replay_buffer_minutes: 0,
+            dictionary_terms: String::new(),
+            custom_prompt: String::new(),
+        }
+    }
+}
+
 /// Per-microphone DSP profile automatically saved and restored by physical microphone name.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -78,8 +148,12 @@ pub struct AppConfig {
     pub mic_profiles: BTreeMap<String, MicProfile>,
     pub shortcut_toggle_nc: Option<String>,
     pub shortcut_toggle_mute: Option<String>,
+    pub shortcut_toggle_dictation: Option<String>,
+    pub shortcut_cancel_dictation: Option<String>,
+    pub shortcut_summarize_replay: Option<String>,
     pub shortcut_sound_enabled: bool,
     pub language: LanguagePreference,
+    pub ai: AiSettings,
 }
 
 impl Default for AppConfig {
@@ -110,16 +184,24 @@ impl Default for AppConfig {
             mic_profiles: BTreeMap::new(),
             shortcut_toggle_nc: None,
             shortcut_toggle_mute: None,
+            shortcut_toggle_dictation: None,
+            shortcut_cancel_dictation: None,
+            shortcut_summarize_replay: None,
             shortcut_sound_enabled: true,
             language: LanguagePreference::Auto,
+            ai: AiSettings::default(),
         }
     }
 }
 
 impl AppConfig {
-    pub fn config_path() -> PathBuf {
+    pub fn config_dir() -> PathBuf {
         let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
-        base.join("shizuka").join("settings.json")
+        base.join("shizuka")
+    }
+
+    pub fn config_path() -> PathBuf {
+        Self::config_dir().join("settings.json")
     }
 
     fn legacy_config_path() -> PathBuf {

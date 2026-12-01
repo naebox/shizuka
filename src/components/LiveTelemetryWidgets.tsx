@@ -280,6 +280,39 @@ export function VoiceAutoLearnProgress({
   );
 }
 
+export function AiSoundDiagLiveProgress({
+  progressId,
+  t,
+}: {
+  progressId: string;
+  t: UiMessages;
+}) {
+  const telemetry = useLiveTelemetry();
+  const pct = Math.max(
+    0,
+    Math.min(100, Math.round(telemetry?.ai_diag_progress_pct ?? 0))
+  );
+
+  return (
+    <div className="ai-diag-progress-box">
+      <div className="slider-top">
+        <label htmlFor={progressId} className="voice-enroll-prompt">
+          {t.micTest.aiDiag.recordingPrompt}
+        </label>
+        <span className="slider-val">{pct}%</span>
+      </div>
+      <progress
+        id={progressId}
+        className="update-progress"
+        max={100}
+        value={pct}
+        aria-valuetext={`${pct}%`}
+      />
+      <span className="field-hint">{t.micTest.aiDiag.recordingHint}</span>
+    </div>
+  );
+}
+
 export function MicTestLiveMeter({
   monMeterId,
   liveMonitorEnabled,
@@ -321,7 +354,9 @@ export function SettingsDiagGrid({
       : connState === "reconnecting"
       ? t.settings.diagStateReconnecting
       : t.settings.diagStateStopped;
-  const driftPpm = telemetry?.drift_ppm ?? 0;
+  const rawDriftPpm = telemetry?.drift_ppm ?? 0;
+  const roundedDriftPpm =
+    Math.abs(rawDriftPpm) < 0.5 ? 0 : Math.round(rawDriftPpm);
 
   return (
     <div className="diag-grid">
@@ -332,8 +367,8 @@ export function SettingsDiagGrid({
       <div className="diag-item">
         <span className="diag-key">{t.settings.diagClockSync}</span>
         <span className="diag-val">
-          {driftPpm >= 0 ? "+" : ""}
-          {driftPpm.toFixed(0)} ppm
+          {roundedDriftPpm >= 0 ? "+" : ""}
+          {roundedDriftPpm} ppm
         </span>
       </div>
       <div className="diag-item">
