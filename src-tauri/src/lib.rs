@@ -1747,6 +1747,8 @@ fn show_floating_summary_window(app: &AppHandle) {
         return;
     }
 
+    // Delegate outer border, corner rounding, and drop shadow to the OS native frame
+    // (Win11 DWM rounded corners / macOS shadow) for edge-to-edge rendering with zero corner bleed.
     let builder = WebviewWindowBuilder::new(
         app,
         FLOATING_SUMMARY_WIN_LABEL,
@@ -1758,6 +1760,7 @@ fn show_floating_summary_window(app: &AppHandle) {
     .maximizable(false)
     .minimizable(false)
     .decorations(false)
+    .shadow(true)
     .always_on_top(true)
     .skip_taskbar(true)
     .focused(false)

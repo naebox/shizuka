@@ -4,18 +4,11 @@ import { listen } from "@tauri-apps/api/event";
 import {
   Check,
   CheckCircle2,
-  ClipboardList,
   Copy,
-  History,
-  Keyboard,
-  Languages,
+  CornerDownLeft,
   Mic,
   MicOff,
-  SlidersHorizontal,
-  Sparkles,
-  Square,
   Trash2,
-  X,
 } from "lucide-react";
 import type { UiMessages } from "../i18n";
 import { refreshTelemetryNow, useLiveTelemetry } from "../telemetryStore";
@@ -25,6 +18,7 @@ import type {
   DictationMode,
   DictationStateSnapshot,
   ReplayStateSnapshot,
+  ShortcutAction,
 } from "../types";
 import { formatReplaySummaryPlainText } from "./FloatingSummaryWindow";
 
@@ -40,7 +34,7 @@ interface AiAssistTabProps {
   t: UiMessages;
   onConfigUpdated: (cfg: AppConfig) => void;
   onOpenAiSettings: () => void;
-  onOpenShortcutsSettings: () => void;
+  onOpenShortcutsSettings: (action: ShortcutAction) => void;
 }
 
 function formatIpcError(err: unknown): string {
@@ -52,12 +46,10 @@ function formatIpcError(err: unknown): string {
 }
 
 function formatElapsedTime(elapsedDs: number): string {
-  const totalTenths = Math.max(0, Math.floor(elapsedDs));
-  const totalSec = Math.floor(totalTenths / 10);
-  const tenths = totalTenths % 10;
+  const totalSec = Math.max(0, Math.floor(elapsedDs / 10));
   const mins = Math.floor(totalSec / 60);
   const secs = totalSec % 60;
-  return `${mins}:${String(secs).padStart(2, "0")}.${tenths}`;
+  return `${mins}:${String(secs).padStart(2, "0")}`;
 }
 
 function formatTimestampClock(epochMs: number): string {
@@ -74,26 +66,8 @@ function DictationElapsedTimer() {
   const live = useLiveTelemetry();
   const ds = live?.ai_dict_elapsed_ds ?? 0;
   return (
-    <span className="dict-elapsed-timer" aria-hidden="true">
+    <span className="ai-dict-capsule-timer" aria-live="off">
       {formatElapsedTime(ds)}
-    </span>
-  );
-}
-
-function formatBufferMmSs(totalSec: number): string {
-  const s = Math.max(0, Math.floor(totalSec));
-  const mins = Math.floor(s / 60);
-  const secs = s % 60;
-  return `${mins}:${String(secs).padStart(2, "0")}`;
-}
-
-function ReplayBufferedBadge({ t }: { t: UiMessages }) {
-  const live = useLiveTelemetry();
-  const sec = live?.ai_replay_buffered_sec ?? 0;
-  return (
-    <span className="replay-live-pill" aria-hidden="true">
-      <span className="replay-live-dot" />
-      <span>{t.aiAssist.replayBufferedBadge(formatBufferMmSs(sec))}</span>
     </span>
   );
 }
@@ -118,6 +92,8 @@ export function AiAssistTab({
   const modeEngId = `${uid}-mode-eng`;
   const modeCustomId = `${uid}-mode-custom`;
   const procProgressId = `${uid}-dict-proc`;
+  const recHintId = `${uid}-dict-rec-hint`;
+  const soloMuteId = `${uid}-dict-solo-mute`;
   const replayProcProgressId = `${uid}-replay-proc`;
 
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -367,14 +343,18 @@ export function AiAssistTab({
     }
   };
 
-  const currentModeDesc =
-    ai.dictation_mode === "polite"
-      ? t.aiAssist.modePoliteDesc
-      : ai.dictation_mode === "english"
-      ? t.aiAssist.modeEnglishDesc
-      : ai.dictation_mode === "custom"
-      ? t.aiAssist.modeCustomDesc
-      : t.aiAssist.modeStandardDesc;
+  const modeDesc = (mode: DictationMode): string => {
+    switch (mode) {
+      case "polite":
+        return t.aiAssist.modePoliteDesc;
+      case "english":
+        return t.aiAssist.modeEnglishDesc;
+      case "custom":
+        return t.aiAssist.modeCustomDesc;
+      case "standard":
+        return t.aiAssist.modeStandardDesc;
+    }
+  };
 
   const displayError = localError || snap.last_error;
   const displayReplayError = localReplayError || replaySnap.last_error;
@@ -382,150 +362,168 @@ export function AiAssistTab({
   const latestReplay = replaySnap.entries[0] ?? null;
 
   return (
-    <div ref={rootRef} className="tabpanel-stack">
+    <div ref={rootRef} className="sheet-panel">
+      {/* Band 1: Voice Typing / Dictation */}
       <section
-        className={`card ai-dict-hero-card ${
+        className={`sheet-band ai-dict-band ${
           dictRecording ? "is-recording" : ""
         }`}
         aria-labelledby={`${uid}-dict-heading`}
       >
-        <div className="section-header">
-          <h2 id={`${uid}-dict-heading`} className="section-title">
-            <Mic size={14} aria-hidden="true" />
-            <span>{t.aiAssist.dictationTitle}</span>
+        <div className="sheet-band-header">
+          <h2 id={`${uid}-dict-heading`} className="sheet-heading">
+            {t.aiAssist.dictationTitle}
           </h2>
-          {dictRecording && dictMutedVirtual ? (
-            <span className="status-indicator is-solo-mute" role="status">
-              <MicOff size={11} aria-hidden="true" />
-              <span>{t.aiAssist.soloMuteBadge}</span>
-            </span>
-          ) : shortcutLabel ? (
-            <kbd className="shortcut-kbd">{shortcutLabel}</kbd>
+          <button
+            type="button"
+            className="sheet-inline-link"
+            onClick={onOpenAiSettings}
+          >
+            {t.aiAssist.openDictSettingsBtn}
+          </button>
+        </div>
+
+        <fieldset className="segmented-fieldset">
+          <legend className="visually-hidden">{t.aiAssist.modeLegend}</legend>
+          <div className="segmented-grid seg-grid-4">
+            {(
+              [
+                ["standard", modeStdId, t.aiAssist.modeStandard],
+                ["polite", modePoliteId, t.aiAssist.modePolite],
+                ["english", modeEngId, t.aiAssist.modeEnglish],
+                ["custom", modeCustomId, t.aiAssist.modeCustom],
+              ] as const
+            ).map(([val, inputId, label]) => (
+              <label
+                key={val}
+                htmlFor={inputId}
+                title={modeDesc(val)}
+                className={`seg-option ${
+                  ai.dictation_mode === val ? "is-selected" : ""
+                }`}
+              >
+                <input
+                  id={inputId}
+                  type="radio"
+                  name="ai_dictation_mode"
+                  className="visually-hidden"
+                  checked={ai.dictation_mode === val}
+                  onChange={() => void handleModeChange(val)}
+                />
+                <span>{label}</span>
+              </label>
+            ))}
+          </div>
+        </fieldset>
+
+        <div className="ai-dict-action-slot">
+          {dictProcessing ? (
+            <div className="ai-dict-processing-bar" role="status">
+              <progress
+                id={procProgressId}
+                className="loading-spinner ai-dict-spinner"
+                aria-label={t.aiAssist.processingLabel}
+              />
+              <label
+                htmlFor={procProgressId}
+                className="ai-dict-processing-label"
+              >
+                {t.aiAssist.processingLabel}
+              </label>
+            </div>
+          ) : dictRecording ? (
+            <div
+              className="ai-dict-recording-bar"
+              role="group"
+              aria-label={t.aiAssist.recordingControlsAria}
+              aria-describedby={dictMutedVirtual ? soloMuteId : recHintId}
+            >
+              <div className="ai-dict-capsule-status">
+                <span className="dict-rec-dot" aria-hidden="true" />
+                <DictationElapsedTimer />
+              </div>
+
+              <div className="ai-dict-capsule-actions">
+                <button
+                  type="button"
+                  className="ai-dict-capsule-finish"
+                  onClick={() => void handleToggleDictation()}
+                >
+                  <span>{t.aiAssist.finishBtn}</span>
+                  <CornerDownLeft size={12} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="ai-dict-capsule-cancel"
+                  onClick={() => void handleCancelDictation()}
+                >
+                  <span>{t.aiAssist.cancelBtn}</span>
+                </button>
+              </div>
+            </div>
           ) : (
             <button
               type="button"
-              className="shortcut-record-btn"
-              onClick={onOpenShortcutsSettings}
+              className="ai-dict-main-btn"
+              disabled={!streamRunning}
+              onClick={() => void handleToggleDictation()}
             >
-              <Keyboard size={11} aria-hidden="true" />
-              <span>{t.aiAssist.assignShortcutBtn}</span>
+              <Mic size={15} aria-hidden="true" />
+              <span>{t.aiAssist.startBtn}</span>
             </button>
           )}
         </div>
 
-        {dictProcessing ? (
-          <div className="ai-diag-progress-box">
-            <div className="update-progress-row">
-              <progress
-                id={procProgressId}
-                className="progress-spinner"
-                aria-label={t.aiAssist.processingLabel}
-              />
-              <label htmlFor={procProgressId} className="field-hint">
-                {t.aiAssist.processingLabel}
-              </label>
-            </div>
-          </div>
-        ) : (
-          <div className="ai-dict-trigger-area">
-            <div className="ai-dict-btn-row">
+        <div className="sheet-guide-row">
+          {dictRecording && dictMutedVirtual ? (
+            <span id={soloMuteId} className="sheet-solo-mute" role="status">
+              <MicOff size={12} aria-hidden="true" />
+              <span>{t.aiAssist.soloMuteBadge}</span>
+            </span>
+          ) : dictRecording ? (
+            <span id={recHintId} className="sheet-guide-text">
+              {t.aiAssist.recordingLabel}
+            </span>
+          ) : (
+            <>
+              <span className="sheet-guide-text">
+                {ai.auto_paste
+                  ? t.aiAssist.autoPasteHintOn
+                  : t.aiAssist.autoPasteHintOff}
+              </span>
               <button
                 type="button"
-                className={`ai-dict-main-btn ${
-                  dictRecording ? "is-recording" : ""
+                className={`sheet-inline-link ${
+                  shortcutLabel ? "is-shortcut" : ""
                 }`}
-                disabled={!streamRunning && !dictRecording}
-                onClick={() => void handleToggleDictation()}
+                onClick={() => onOpenShortcutsSettings("toggle_dictation")}
+                aria-label={
+                  shortcutLabel
+                    ? t.aiAssist.changeDictationShortcutAria(shortcutLabel)
+                    : t.aiAssist.setDictationShortcutAria
+                }
+                title={
+                  shortcutLabel ? t.settings.shortcutClickToChange : undefined
+                }
               >
-                {dictRecording ? (
-                  <>
-                    <span className="dict-rec-dot" aria-hidden="true" />
-                    <Square size={13} fill="currentColor" aria-hidden="true" />
-                    <span>{t.aiAssist.finishBtn}</span>
-                    <DictationElapsedTimer />
-                  </>
+                {shortcutLabel ? (
+                  <kbd>{shortcutLabel}</kbd>
                 ) : (
-                  <>
-                    <Mic size={15} aria-hidden="true" />
-                    <span>{t.aiAssist.startBtn}</span>
-                  </>
+                  t.aiAssist.assignShortcutBtn
                 )}
               </button>
-              {dictRecording && (
-                <button
-                  type="button"
-                  className="shortcut-record-btn ai-dict-cancel-btn"
-                  onClick={() => void handleCancelDictation()}
-                >
-                  <X size={13} aria-hidden="true" />
-                  <span>{t.aiAssist.cancelBtn}</span>
-                </button>
-              )}
-            </div>
-            <span className="field-hint">
-              {dictRecording
-                ? t.aiAssist.recordingLabel
-                : ai.auto_paste
-                ? t.aiAssist.autoPasteHintOn
-                : t.aiAssist.autoPasteHintOff}
-            </span>
-          </div>
-        )}
-
-        <div className="ai-dict-mode-block">
-          <fieldset className="segmented-fieldset">
-            <legend className="fieldset-legend">{t.aiAssist.modeLegend}</legend>
-            <div className="segmented-grid seg-grid-4">
-              {(
-                [
-                  ["standard", modeStdId, t.aiAssist.modeStandard],
-                  ["polite", modePoliteId, t.aiAssist.modePolite],
-                  ["english", modeEngId, t.aiAssist.modeEnglish],
-                  ["custom", modeCustomId, t.aiAssist.modeCustom],
-                ] as const
-              ).map(([val, inputId, label]) => (
-                <label
-                  key={val}
-                  htmlFor={inputId}
-                  className={`seg-option ${
-                    ai.dictation_mode === val ? "is-selected" : ""
-                  }`}
-                >
-                  <input
-                    id={inputId}
-                    type="radio"
-                    name="ai_dictation_mode"
-                    className="visually-hidden"
-                    checked={ai.dictation_mode === val}
-                    onChange={() => void handleModeChange(val)}
-                  />
-                  <span>{label}</span>
-                </label>
-              ))}
-            </div>
-          </fieldset>
-
-          <div className="ai-dict-mode-footer">
-            <span className="field-hint">{currentModeDesc}</span>
-            <button
-              type="button"
-              className="shortcut-record-btn"
-              onClick={onOpenAiSettings}
-            >
-              <SlidersHorizontal size={11} aria-hidden="true" />
-              <span>{t.aiAssist.openDictSettingsBtn}</span>
-            </button>
-          </div>
+            </>
+          )}
         </div>
 
         {displayError && (
-          <div className="error-banner" role="alert">
+          <div className="sheet-inline-error" role="alert">
             <span>{displayError}</span>
           </div>
         )}
 
         {!displayError && snap.last_notice && (
-          <div className="ai-dict-notice-row" role="status">
+          <div className="sheet-inline-notice" role="status">
             <CheckCircle2
               size={13}
               className="voice-enrolled-icon"
@@ -536,124 +534,116 @@ export function AiAssistTab({
         )}
       </section>
 
-      {/* Instant 1–3 Min Replay Summary & Translation */}
+      {/* Band 2: Quick Summary / Replay */}
       <section
-        className="card ai-replay-card"
+        className="sheet-band ai-replay-band"
         aria-labelledby={`${uid}-replay-heading`}
       >
-        <div className="section-header">
-          <h2 id={`${uid}-replay-heading`} className="section-title">
-            <History size={14} aria-hidden="true" />
-            <span>{t.aiAssist.replayTitle}</span>
+        <div className="sheet-replay-header">
+          <h2 id={`${uid}-replay-heading`} className="sheet-heading">
+            {t.aiAssist.replayTitle}
           </h2>
-          <div className="ai-replay-header-meta">
-            {replayActive ? (
-              <ReplayBufferedBadge t={t} />
-            ) : (
-              <span className="ai-diag-mode-pill">
-                {t.aiAssist.replayOffBadge}
-              </span>
-            )}
-            {replayShortcutLabel && (
-              <kbd className="shortcut-kbd">{replayShortcutLabel}</kbd>
-            )}
-          </div>
+          <fieldset className="ai-replay-window-seg">
+            <legend className="visually-hidden">
+              {t.aiAssist.replayWindowLegend}
+            </legend>
+            {(
+              [
+                [0, t.aiAssist.replayOffShort],
+                [1, t.aiAssist.replay1MinShort],
+                [3, t.aiAssist.replay3MinShort],
+              ] as const
+            ).map(([mins, lbl]) => {
+              const optId = `${uid}-rep-win-${mins}`;
+              return (
+                <label
+                  key={mins}
+                  htmlFor={optId}
+                  className={`seg-option ${
+                    ai.replay_buffer_minutes === mins ? "is-selected" : ""
+                  }`}
+                >
+                  <input
+                    id={optId}
+                    type="radio"
+                    name="ai_replay_quick_win"
+                    className="visually-hidden"
+                    checked={ai.replay_buffer_minutes === mins}
+                    onChange={() => void handleReplayBufferChange(mins)}
+                  />
+                  <span>{lbl}</span>
+                </label>
+              );
+            })}
+          </fieldset>
         </div>
 
-        {!replayActive ? (
-          <div className="ai-replay-off-box">
-            <p className="field-hint">{t.aiAssist.replayOffHint}</p>
-            <div className="ai-replay-enable-row">
-              <button
-                type="button"
-                className="shortcut-record-btn ai-replay-enable-btn"
-                onClick={() => void handleReplayBufferChange(1)}
-              >
-                <Sparkles size={12} aria-hidden="true" />
-                <span>{t.aiAssist.replayEnable1MinBtn}</span>
-              </button>
-              <button
-                type="button"
-                className="shortcut-record-btn ai-replay-enable-btn"
-                onClick={() => void handleReplayBufferChange(3)}
-              >
-                <Sparkles size={12} aria-hidden="true" />
-                <span>{t.aiAssist.replayEnable3MinBtn}</span>
-              </button>
-            </div>
-          </div>
-        ) : replayProcessing ? (
-          <div className="ai-diag-progress-box">
-            <div className="update-progress-row">
+        <div className="sheet-replay-action-slot">
+          {replayProcessing ? (
+            <div className="ai-replay-processing-bar" role="status">
               <progress
                 id={replayProcProgressId}
-                className="progress-spinner"
+                className="loading-spinner ai-dict-spinner"
                 aria-label={t.aiAssist.replayProcessingLabel}
               />
-              <label htmlFor={replayProcProgressId} className="field-hint">
+              <label
+                htmlFor={replayProcProgressId}
+                className="ai-dict-processing-label"
+              >
                 {t.aiAssist.replayProcessingLabel}
               </label>
             </div>
-          </div>
-        ) : (
-          <div className="ai-replay-active-box">
-            <div className="ai-replay-action-row">
-              <button
-                type="button"
-                className="btn primary ai-replay-summarize-btn"
-                disabled={!streamRunning}
-                onClick={() => void handleSummarizeReplay()}
-              >
-                <Sparkles size={13} aria-hidden="true" />
-                <span>{t.aiAssist.replaySummarizeBtn}</span>
-              </button>
+          ) : (
+            <button
+              type="button"
+              className="sheet-btn sheet-replay-trigger-btn"
+              disabled={!replayActive || !streamRunning}
+              onClick={() => void handleSummarizeReplay()}
+            >
+              <span>{t.aiAssist.replaySummarizeBtn}</span>
+            </button>
+          )}
+        </div>
 
-              <fieldset className="ai-replay-mini-seg">
-                <legend className="visually-hidden">
-                  {t.aiAssist.replayWindowLegend}
-                </legend>
-                {(
-                  [
-                    [0, t.aiAssist.replayOffShort],
-                    [1, t.aiAssist.replay1MinShort],
-                    [3, t.aiAssist.replay3MinShort],
-                  ] as const
-                ).map(([mins, lbl]) => {
-                  const optId = `${uid}-rep-win-${mins}`;
-                  return (
-                    <label
-                      key={mins}
-                      htmlFor={optId}
-                      className={`seg-option ${
-                        ai.replay_buffer_minutes === mins ? "is-selected" : ""
-                      }`}
-                    >
-                      <input
-                        id={optId}
-                        type="radio"
-                        name="ai_replay_quick_win"
-                        className="visually-hidden"
-                        checked={ai.replay_buffer_minutes === mins}
-                        onChange={() => void handleReplayBufferChange(mins)}
-                      />
-                      <span>{lbl}</span>
-                    </label>
-                  );
-                })}
-              </fieldset>
-            </div>
-            <span className="field-hint">{t.aiAssist.replayHintActive}</span>
-          </div>
-        )}
+        <div className="sheet-guide-row">
+          <span className="sheet-guide-text">
+            {replayActive
+              ? t.aiAssist.replayHintActive
+              : t.aiAssist.replayOffHint}
+          </span>
+          <button
+            type="button"
+            className={`sheet-inline-link ${
+              replayShortcutLabel ? "is-shortcut" : ""
+            }`}
+            onClick={() => onOpenShortcutsSettings("summarize_replay")}
+            aria-label={
+              replayShortcutLabel
+                ? t.aiAssist.changeReplayShortcutAria(replayShortcutLabel)
+                : t.aiAssist.setReplayShortcutAria
+            }
+            title={
+              replayShortcutLabel
+                ? t.settings.shortcutClickToChange
+                : undefined
+            }
+          >
+            {replayShortcutLabel ? (
+              <kbd>{replayShortcutLabel}</kbd>
+            ) : (
+              t.aiAssist.assignShortcutBtn
+            )}
+          </button>
+        </div>
 
         {displayReplayError && (
-          <div className="error-banner" role="alert">
+          <div className="sheet-inline-error" role="alert">
             <span>{displayReplayError}</span>
           </div>
         )}
 
         {!displayReplayError && replaySnap.last_notice && (
-          <div className="ai-dict-notice-row" role="status">
+          <div className="sheet-inline-notice" role="status">
             <CheckCircle2
               size={13}
               className="voice-enrolled-icon"
@@ -664,7 +654,7 @@ export function AiAssistTab({
         )}
 
         {latestReplay && (
-          <div className="ai-replay-result-card">
+          <div className="sheet-replay-result">
             <textarea
               id={`${uid}-replay-copy-${latestReplay.id}`}
               className="visually-hidden"
@@ -676,25 +666,8 @@ export function AiAssistTab({
                 t.aiAssist.replayTranslationLabel
               )}
             />
-            <div className="ai-dict-entry-meta">
-              <div className="ai-dict-entry-badges">
-                <span className="ai-diag-mode-pill">
-                  {latestReplay.had_remote_audio
-                    ? t.aiAssist.replaySourceBothBadge
-                    : t.aiAssist.replaySourceMicOnlyBadge}
-                </span>
-                <span className="ai-dict-entry-time">
-                  {t.aiAssist.durationSecLabel(
-                    latestReplay.duration_sec.toFixed(0)
-                  )}
-                  {latestReplay.created_epoch_ms
-                    ? ` · ${formatTimestampClock(
-                        latestReplay.created_epoch_ms
-                      )}`
-                    : ""}
-                </span>
-              </div>
-
+            <div className="sheet-replay-result-top">
+              <p className="sheet-replay-headline">{latestReplay.headline}</p>
               <div className="ai-replay-result-actions">
                 <div className="copy-action">
                   <button
@@ -728,75 +701,82 @@ export function AiAssistTab({
               </div>
             </div>
 
-            <div className="replay-summary-content">
-              <p className="replay-summary-headline">{latestReplay.headline}</p>
-              {latestReplay.points.length > 0 && (
-                <ul className="replay-summary-points">
-                  {latestReplay.points.map((pt, idx) => (
-                    <li key={idx}>{pt}</li>
-                  ))}
-                </ul>
+            {latestReplay.points.length > 0 && (
+              <ul className="sheet-replay-points">
+                {latestReplay.points.map((pt, idx) => (
+                  <li key={idx}>{pt}</li>
+                ))}
+              </ul>
+            )}
+
+            {latestReplay.translation && (
+              <div className="sheet-replay-translation">
+                <span className="sheet-replay-translation-label">
+                  {t.aiAssist.replayTranslationLabel}
+                </span>
+                <p className="sheet-replay-translation-text">
+                  {latestReplay.translation}
+                </p>
+              </div>
+            )}
+
+            <div className="sheet-plain-meta">
+              {latestReplay.had_remote_audio
+                ? t.aiAssist.replaySourceBothBadge
+                : t.aiAssist.replaySourceMicOnlyBadge}
+              {" · "}
+              {t.aiAssist.durationSecLabel(
+                latestReplay.duration_sec.toFixed(0)
               )}
-              {latestReplay.translation && (
-                <div className="replay-translation-box">
-                  <span className="replay-translation-badge">
-                    <Languages size={11} aria-hidden="true" />
-                    <span>{t.aiAssist.replayTranslationLabel}</span>
-                  </span>
-                  <p className="replay-translation-text">
-                    {latestReplay.translation}
-                  </p>
-                </div>
-              )}
+              {latestReplay.created_epoch_ms
+                ? ` · ${formatTimestampClock(latestReplay.created_epoch_ms)}`
+                : ""}
             </div>
           </div>
         )}
       </section>
 
+      {/* Band 3: Recent History */}
       <section
-        className="card ai-dict-history-card"
+        className="sheet-band ai-history-band"
         aria-labelledby={`${uid}-history-heading`}
       >
-        <div className="section-header">
-          <h2 id={`${uid}-history-heading`} className="section-title">
-            <ClipboardList size={14} aria-hidden="true" />
-            <span>{t.aiAssist.historyTitle}</span>
+        <div className="sheet-band-header">
+          <h2 id={`${uid}-history-heading`} className="sheet-heading">
+            {t.aiAssist.historyTitle}
           </h2>
           {snap.entries.length > 0 && (
             <button
               type="button"
-              className="shortcut-record-btn"
+              className="sheet-inline-link"
               onClick={() => void handleClearHistory()}
             >
-              <Trash2 size={11} aria-hidden="true" />
-              <span>{t.aiAssist.clearHistoryBtn}</span>
+              {t.aiAssist.clearHistoryBtn}
             </button>
           )}
         </div>
 
         {snap.entries.length === 0 ? (
-          <p className="field-hint ai-dict-empty-history">
-            {t.aiAssist.emptyHistoryHint}
-          </p>
+          <p className="field-hint">{t.aiAssist.emptyHistoryHint}</p>
         ) : (
-          <ul className="ai-dict-history-list">
+          <ul className="sheet-history-list">
             {snap.entries.map((entry) => {
               const entryTextId = `${uid}-dict-entry-${entry.id}`;
               const clock = formatTimestampClock(entry.created_epoch_ms);
               return (
-                <li key={entry.id} className="ai-dict-entry">
-                  <div className="ai-dict-entry-meta">
-                    <div className="ai-dict-entry-badges">
-                      <span className="ai-diag-mode-pill">
-                        {modeLabel(entry.mode)}
-                      </span>
-                      <span className="ai-dict-entry-time">
-                        {t.aiAssist.durationSecLabel(
-                          entry.duration_sec.toFixed(1)
-                        )}
-                        {clock ? ` · ${clock}` : ""}
-                      </span>
-                    </div>
+                <li key={entry.id} className="sheet-history-item">
+                  <p id={entryTextId} className="sheet-history-text">
+                    {entry.text}
+                  </p>
+                  <div className="sheet-history-meta-row">
+                    <span className="sheet-plain-meta">
+                      {modeLabel(entry.mode)}
+                      {" · "}
+                      {t.aiAssist.durationSecLabel(
+                        entry.duration_sec.toFixed(1)
+                      )}
+                      {clock ? ` · ${clock}` : ""}
+                    </span>
 
                     <div className="copy-action">
                       <button
@@ -822,9 +802,6 @@ export function AiAssistTab({
                       <span className="copy-tip" role="status" />
                     </div>
                   </div>
-                  <p id={entryTextId} className="ai-dict-entry-text">
-                    {entry.text}
-                  </p>
                 </li>
               );
             })}

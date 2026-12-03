@@ -1,4 +1,5 @@
 import {
+  createElement,
   type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   useEffect,
@@ -154,10 +155,26 @@ function getMainModelPresets(
       ];
     case "custom_openai":
       return [
-        { value: "qwen3.5:9b", label: mp.customQwen9b },
-        { value: "gemma4:12b", label: mp.customGemma12b },
-        { value: "qwen3.6:35b-a3b", label: mp.customQwen35b },
-        { value: "llama4:scout", label: mp.customLlama4 },
+        {
+          value: "qwen3.5:9b",
+          label: mp.customQwen9b,
+          hint: mp.customQwen9bHint,
+        },
+        {
+          value: "gemma4:12b",
+          label: mp.customGemma12b,
+          hint: mp.customGemma12bHint,
+        },
+        {
+          value: "qwen3.6:35b-a3b",
+          label: mp.customQwen35b,
+          hint: mp.customQwen35bHint,
+        },
+        {
+          value: "llama4:scout",
+          label: mp.customLlama4,
+          hint: mp.customLlama4Hint,
+        },
       ];
   }
 }
@@ -178,11 +195,11 @@ export function formatProviderName(
 ): string {
   switch (provider) {
     case "gemini":
-      return "Google Gemini";
+      return "Gemini";
     case "openai":
       return "OpenAI";
     case "claude":
-      return "Anthropic Claude";
+      return "Claude";
     case "custom_openai":
       return t.settings.ai.providerCustom;
   }
@@ -223,12 +240,14 @@ export function AiSettingsPanel({
   ai,
   keyStatus,
   t,
+  focusVocab = false,
   onConfigUpdated,
   onKeyStatusUpdated,
 }: {
   ai: AiSettings;
   keyStatus: AiKeyStatus;
   t: UiMessages;
+  focusVocab?: boolean;
   onConfigUpdated: (cfg: AppConfig) => void;
   onKeyStatusUpdated: (status: AiKeyStatus) => void;
 }) {
@@ -250,6 +269,16 @@ export function AiSettingsPanel({
   const mainEditBtnRef = useRef<HTMLButtonElement | null>(null);
   const sttKeyInputRef = useRef<HTMLInputElement | null>(null);
   const sttEditBtnRef = useRef<HTMLButtonElement | null>(null);
+  const vocabDetailsRef = useRef<HTMLDetailsElement | null>(null);
+  const vocabSummaryRef = useRef<HTMLElement | null>(null);
+  const didAutoOpenVocabRef = useRef(false);
+  const setVocabDetailsRef = (el: HTMLDetailsElement | null) => {
+    vocabDetailsRef.current = el;
+    if (el && focusVocab && !didAutoOpenVocabRef.current) {
+      didAutoOpenVocabRef.current = true;
+      el.open = true;
+    }
+  };
 
   const [savingKey, setSavingKey] = useState(false);
   const [savingConn, setSavingConn] = useState(false);
@@ -267,6 +296,22 @@ export function AiSettingsPanel({
   useEffect(() => {
     setDraft(normalizeLegacyDraft(ai));
   }, [ai]);
+
+  useEffect(() => {
+    if (!focusVocab) {
+      didAutoOpenVocabRef.current = false;
+      return;
+    }
+    const details = vocabDetailsRef.current;
+    if (!details) return;
+    if (!details.open) {
+      details.open = true;
+    }
+    window.requestAnimationFrame(() => {
+      details.scrollIntoView({ block: "nearest" });
+      vocabSummaryRef.current?.focus({ preventScroll: true });
+    });
+  }, [focusVocab]);
 
   const activeSlot = slotForProvider(draft.provider);
   const activeKeySaved = hasKeyForProvider(keyStatus, draft.provider);
@@ -564,6 +609,7 @@ export function AiSettingsPanel({
   const enableSwitchId = `${uid}-ai-enable`;
   const enableHintId = `${uid}-ai-enable-hint`;
   const formHeadingId = `${uid}-ai-conn-heading`;
+  const behaviorHeadingId = `${uid}-ai-behavior-heading`;
   const keyInputId = `${uid}-ai-key`;
   const modelSelectId = `${uid}-ai-model-select`;
   const modelHintId = `${uid}-ai-model-hint`;
@@ -594,336 +640,362 @@ export function AiSettingsPanel({
 
   return (
     <div className="settings-dialog-body ai-settings-body">
-      {/* Master Enable Switch */}
-      <div className="settings-toggle-row">
-        <div className="settings-toggle-copy">
-          <label htmlFor={enableSwitchId} className="settings-toggle-title">
-            {t.settings.ai.enableTitle}
-          </label>
-          <span id={enableHintId} className="field-hint">
-            {t.settings.ai.enableHint}
-          </span>
+      {/* 1. Master Enable Switch */}
+      <div className="settings-group-card">
+        <div className="settings-cell settings-cell-toggle">
+          <div className="settings-toggle-copy">
+            <label htmlFor={enableSwitchId} className="settings-toggle-title">
+              {t.settings.ai.enableTitle}
+            </label>
+            <span id={enableHintId} className="field-hint">
+              {t.settings.ai.enableHint}
+            </span>
+          </div>
+          <input
+            id={enableSwitchId}
+            name="ai_enabled"
+            type="checkbox"
+            role={supportsNativeSwitch ? undefined : "switch"}
+            className="nc-toggle compact"
+            checked={draft.enabled}
+            aria-describedby={enableHintId}
+            onChange={(e) => {
+              const next = { ...draft, enabled: e.currentTarget.checked };
+              void persistAiSettings(next);
+            }}
+            {...({ switch: "" } as Record<string, string>)}
+          />
         </div>
-        <input
-          id={enableSwitchId}
-          name="ai_enabled"
-          type="checkbox"
-          role={supportsNativeSwitch ? undefined : "switch"}
-          className="nc-toggle compact"
-          checked={draft.enabled}
-          aria-describedby={enableHintId}
-          onChange={(e) => {
-            const next = { ...draft, enabled: e.currentTarget.checked };
-            void persistAiSettings(next);
-          }}
-          {...({ switch: "" } as Record<string, string>)}
-        />
       </div>
 
-      {/* Provider & Connection Form */}
+      {/* 2. Connection Group Card */}
       <form
         ref={connFormRef}
-        className="settings-group ai-conn-form"
+        className="settings-section ai-conn-form"
         aria-labelledby={formHeadingId}
         onSubmit={(e) => e.preventDefault()}
       >
-        <span id={formHeadingId} className="settings-group-label">
+        <h3 id={formHeadingId} className="settings-section-heading">
           {t.settings.ai.providerGroup}
-        </span>
+        </h3>
 
-        {/* 4 Mutually Exclusive Providers (<fieldset> + <input type="radio">) */}
-        <fieldset className="segmented-fieldset">
-          <legend className="fieldset-legend">
-            {t.settings.ai.providerLegend}
-          </legend>
-          <div className="segmented-grid ai-provider-grid">
-            {(
-              [
-                ["gemini", t.settings.ai.providerGemini],
-                ["openai", t.settings.ai.providerOpenAi],
-                ["claude", t.settings.ai.providerClaude],
-                ["custom_openai", t.settings.ai.providerCustom],
-              ] as const
-            ).map(([prov, label]) => {
-              const radioId = `${uid}-prov-${prov}`;
-              return (
-                <label
-                  key={prov}
-                  htmlFor={radioId}
-                  className={`seg-option ${
-                    draft.provider === prov ? "is-selected" : ""
-                  }`}
-                >
-                  <input
-                    id={radioId}
-                    type="radio"
-                    name="ai_provider"
-                    className="visually-hidden"
-                    checked={draft.provider === prov}
-                    onChange={() => handleProviderChange(prov)}
-                  />
-                  <span>{label}</span>
-                </label>
-              );
-            })}
-          </div>
-        </fieldset>
-
-        <div className="ai-provider-card">
-          {draft.provider === "custom_openai" && (
-            <div className="field">
-              <label htmlFor={customUrlId} className="field-label">
-                {t.settings.ai.customUrlLabel}
-              </label>
-              <span id={customUrlHintId} className="field-hint">
-                {t.settings.ai.customUrlHint}
-              </span>
-              <input
-                id={customUrlId}
-                name="custom_base_url"
-                type="url"
-                required
-                className="text-input"
-                value={draft.custom_base_url}
-                autoCorrect="off"
-                autoCapitalize="none"
-                spellCheck={false}
-                aria-invalid={customUrlInvalid ? "true" : "false"}
-                aria-describedby={
-                  customUrlInvalid
-                    ? `${customUrlHintId} ${customUrlErrId}`
-                    : customUrlHintId
-                }
-                onChange={(e) => {
-                  setDraft({ ...draft, custom_base_url: e.target.value });
-                  syncUrlValidity(e.currentTarget, setCustomUrlInvalid);
-                }}
-                onKeyDown={handleBlurCommitInput}
-                onBlur={(e) => {
-                  syncUrlValidity(e.currentTarget, setCustomUrlInvalid);
-                  if (
-                    e.currentTarget.checkValidity() &&
-                    draft.custom_base_url !== ai.custom_base_url
-                  ) {
-                    void persistAiSettings(draft);
-                  }
-                }}
-                onInvalid={() => setCustomUrlInvalid(true)}
-              />
-              <div id={customUrlErrId} className="field-error-msg">
-                <TriangleAlert size={12} aria-hidden="true" />
-                <span>{t.settings.ai.customUrlInvalid}</span>
-              </div>
-            </div>
-          )}
-
-          {/* API Key Status Row (Saved) or Input Row (Unset / Editing) */}
-          {activeKeySaved && !editingMainKey ? (
-            <div className="ai-key-status-row">
-              <div className="voice-enroll-status">
-                <CheckCircle2
-                  size={13}
-                  className="voice-enroll-check"
-                  aria-hidden="true"
-                />
-                <span>{t.settings.ai.keyConfiguredStatus}</span>
-              </div>
-              <div className="ai-key-status-actions">
-                <button
-                  ref={mainEditBtnRef}
-                  type="button"
-                  className="shortcut-record-btn"
-                  disabled={savingKey}
-                  onClick={handleStartEditMainKey}
-                >
-                  <span>{t.settings.ai.changeKeyBtn}</span>
-                  <span className="visually-hidden">
-                    {" "}
-                    ({t.settings.ai.apiKeyLabel})
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  className="shortcut-record-btn ai-key-subbtn"
-                  disabled={savingKey}
-                  onClick={() => void handleClearKey(activeSlot)}
-                >
-                  <span>{t.settings.ai.clearKeyBtn}</span>
-                  <span className="visually-hidden">
-                    {" "}
-                    ({t.settings.ai.apiKeyLabel})
-                  </span>
-                </button>
-              </div>
-            </div>
-          ) : (
-            <div className="field">
-              <label htmlFor={keyInputId} className="field-label">
-                {draft.provider === "custom_openai"
-                  ? t.settings.ai.apiKeyOptionalLabel
-                  : t.settings.ai.apiKeyLabel}
-              </label>
-
-              <div className="ai-secret-row">
-                <div className="ai-secret-input-wrap">
-                  <input
-                    ref={mainKeyInputRef}
-                    id={keyInputId}
-                    name="api_key"
-                    type={showMainKey ? "text" : "password"}
-                    className={`text-input ${
-                      apiKeyInput.trim() ? "has-trailing-btn" : ""
-                    }`}
-                    value={apiKeyInput}
-                    placeholder={
-                      activeKeySaved && editingMainKey
-                        ? t.settings.ai.keyReplacePlaceholder
-                        : t.settings.ai.keyEmptyPlaceholder
-                    }
-                    autoComplete="off"
-                    autoCorrect="off"
-                    autoCapitalize="none"
-                    spellCheck={false}
-                    onChange={(e) => setApiKeyInput(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (
-                        activeKeySaved &&
-                        editingMainKey &&
-                        (e.key === "Escape" || e.code === "Escape")
-                      ) {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        handleCancelEditMainKey();
-                        return;
-                      }
-                      if (e.key === "Enter") {
-                        e.preventDefault();
-                        if (e.nativeEvent.isComposing || e.keyCode === 229) {
-                          return;
-                        }
-                        if (apiKeyInput.trim()) {
-                          void handleSaveMainKey();
-                        }
-                      }
-                    }}
-                  />
-                  {apiKeyInput.trim().length > 0 && (
-                    <button
-                      type="button"
-                      className="icon-btn ai-eye-btn"
-                      aria-pressed={showMainKey}
-                      aria-label={
-                        showMainKey
-                          ? t.settings.ai.hideKeyAria
-                          : t.settings.ai.showKeyAria
-                      }
-                      onClick={() => setShowMainKey((v) => !v)}
+        <div className="settings-group-card">
+          {/* Cell 1: Provider Segmented Control */}
+          <div className="settings-cell settings-cell-stack">
+            <fieldset className="segmented-fieldset settings-cell-fieldset">
+              <legend className="fieldset-legend settings-cell-legend">
+                {t.settings.ai.providerLegend}
+              </legend>
+              <div className="segmented-grid ai-provider-grid">
+                {(
+                  [
+                    ["gemini", t.settings.ai.providerGemini],
+                    ["openai", t.settings.ai.providerOpenAi],
+                    ["claude", t.settings.ai.providerClaude],
+                    ["custom_openai", t.settings.ai.providerCustom],
+                  ] as const
+                ).map(([prov, label]) => {
+                  const radioId = `${uid}-prov-${prov}`;
+                  return (
+                    <label
+                      key={prov}
+                      htmlFor={radioId}
+                      className={`seg-option ${
+                        draft.provider === prov ? "is-selected" : ""
+                      }`}
                     >
-                      {showMainKey ? (
-                        <EyeOff size={13} aria-hidden="true" />
-                      ) : (
-                        <Eye size={13} aria-hidden="true" />
-                      )}
-                    </button>
-                  )}
-                </div>
-
-                <button
-                  type="button"
-                  className="shortcut-record-btn ai-save-key-primary"
-                  disabled={!apiKeyInput.trim() || savingKey}
-                  onClick={() => void handleSaveMainKey()}
-                >
-                  <span>{t.settings.ai.saveKeyBtn}</span>
-                  <span className="visually-hidden">
-                    {" "}
-                    ({t.settings.ai.apiKeyLabel})
-                  </span>
-                </button>
-                {activeKeySaved && editingMainKey && (
-                  <button
-                    type="button"
-                    className="shortcut-record-btn ai-key-subbtn"
-                    disabled={savingKey}
-                    onClick={handleCancelEditMainKey}
-                  >
-                    <span>{t.settings.ai.cancelEditKeyBtn}</span>
-                  </button>
-                )}
+                      <input
+                        id={radioId}
+                        type="radio"
+                        name="ai_provider"
+                        className="visually-hidden"
+                        checked={draft.provider === prov}
+                        onChange={() => handleProviderChange(prov)}
+                      />
+                      <span>{label}</span>
+                    </label>
+                  );
+                })}
               </div>
-            </div>
-          )}
+            </fieldset>
+          </div>
 
-          {/* Model Selector + Optional Custom ID Input */}
-          <div className="field">
-            <label htmlFor={modelSelectId} className="field-label">
-              {t.settings.ai.modelLabel}
-            </label>
-            <select
-              id={modelSelectId}
-              name="model_preset"
-              className="brand-select"
-              value={mainSelectValue}
-              aria-describedby={
-                matchedMainPreset?.hint && !showCustomMainModelInput
-                  ? modelHintId
-                  : undefined
-              }
-              onChange={(e) => {
-                const chosen = e.target.value;
-                if (chosen === CUSTOM_MODEL_SENTINEL) {
-                  setForceCustomMainModel(true);
-                } else {
-                  setForceCustomMainModel(false);
-                  updateActiveModel(chosen, true);
-                }
-              }}
-            >
-              {mainModelPresets.map((p) => (
-                <option key={p.value} value={p.value}>
-                  {p.label}
-                </option>
-              ))}
-              <option value={CUSTOM_MODEL_SENTINEL}>
-                {t.settings.ai.modelCustomOption}
-              </option>
-            </select>
-            {matchedMainPreset?.hint && !showCustomMainModelInput && (
-              <span id={modelHintId} className="field-hint">
-                {matchedMainPreset.hint}
-              </span>
-            )}
-            {showCustomMainModelInput && (
-              <div className="ai-custom-model-box">
-                <label htmlFor={modelInputId} className="field-label">
-                  {t.settings.ai.customModelInputLabel}
+          {/* Cell 2: Base URL (if custom) + API Key + Privacy Note */}
+          <div className="settings-cell settings-cell-stack">
+            {draft.provider === "custom_openai" && (
+              <div className="field">
+                <label htmlFor={customUrlId} className="field-label">
+                  {t.settings.ai.customUrlLabel}
                 </label>
+                <span id={customUrlHintId} className="field-hint">
+                  {t.settings.ai.customUrlHint}
+                </span>
                 <input
-                  id={modelInputId}
-                  name="model_name"
-                  type="text"
+                  id={customUrlId}
+                  name="custom_base_url"
+                  type="url"
                   required
                   className="text-input"
-                  value={activeModelValue}
-                  placeholder={t.settings.ai.customModelPlaceholder}
+                  value={draft.custom_base_url}
                   autoCorrect="off"
                   autoCapitalize="none"
                   spellCheck={false}
-                  onChange={(e) => updateActiveModel(e.target.value, false)}
+                  aria-invalid={customUrlInvalid ? "true" : "false"}
+                  aria-describedby={
+                    customUrlInvalid
+                      ? `${customUrlHintId} ${customUrlErrId}`
+                      : customUrlHintId
+                  }
+                  onChange={(e) => {
+                    setDraft({ ...draft, custom_base_url: e.target.value });
+                    syncUrlValidity(e.currentTarget, setCustomUrlInvalid);
+                  }}
                   onKeyDown={handleBlurCommitInput}
-                  onBlur={() => {
-                    if (activeModelValue.trim()) {
+                  onBlur={(e) => {
+                    syncUrlValidity(e.currentTarget, setCustomUrlInvalid);
+                    if (
+                      e.currentTarget.checkValidity() &&
+                      draft.custom_base_url !== ai.custom_base_url
+                    ) {
                       void persistAiSettings(draft);
                     }
                   }}
+                  onInvalid={() => setCustomUrlInvalid(true)}
                 />
+                <div id={customUrlErrId} className="field-error-msg">
+                  <TriangleAlert size={12} aria-hidden="true" />
+                  <span>{t.settings.ai.customUrlInvalid}</span>
+                </div>
               </div>
             )}
+
+            {/* API Key Status Row (Saved) or Input Row (Unset / Editing) */}
+            <div className="field ai-key-field">
+              {activeKeySaved && !editingMainKey ? (
+                <span className="field-label">
+                  {draft.provider === "custom_openai"
+                    ? t.settings.ai.apiKeyOptionalLabel
+                    : t.settings.ai.apiKeyLabel}
+                </span>
+              ) : (
+                <label htmlFor={keyInputId} className="field-label">
+                  {draft.provider === "custom_openai"
+                    ? t.settings.ai.apiKeyOptionalLabel
+                    : t.settings.ai.apiKeyLabel}
+                </label>
+              )}
+              {activeKeySaved && !editingMainKey ? (
+                <div className="ai-key-status-row">
+                  <div className="voice-enroll-status">
+                    <CheckCircle2
+                      size={13}
+                      className="voice-enroll-check"
+                      aria-hidden="true"
+                    />
+                    <span className="ai-key-status-text">
+                      {t.settings.ai.keyConfiguredStatus}
+                    </span>
+                  </div>
+                  <div className="ai-key-status-actions">
+                    <button
+                      ref={mainEditBtnRef}
+                      type="button"
+                      className="shortcut-record-btn"
+                      disabled={savingKey}
+                      onClick={handleStartEditMainKey}
+                    >
+                      <span>{t.settings.ai.changeKeyBtn}</span>
+                      <span className="visually-hidden">
+                        {" "}
+                        ({t.settings.ai.apiKeyLabel})
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="shortcut-record-btn ai-key-subbtn"
+                      disabled={savingKey}
+                      onClick={() => void handleClearKey(activeSlot)}
+                    >
+                      <span>{t.settings.ai.clearKeyBtn}</span>
+                      <span className="visually-hidden">
+                        {" "}
+                        ({t.settings.ai.apiKeyLabel})
+                      </span>
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="ai-secret-row">
+                  <div className="ai-secret-input-wrap">
+                    <input
+                      ref={mainKeyInputRef}
+                      id={keyInputId}
+                      name="api_key"
+                      type={showMainKey ? "text" : "password"}
+                      className={`text-input ${
+                        apiKeyInput.trim() ? "has-trailing-btn" : ""
+                      }`}
+                      value={apiKeyInput}
+                      placeholder={
+                        activeKeySaved && editingMainKey
+                          ? t.settings.ai.keyReplacePlaceholder
+                          : t.settings.ai.keyEmptyPlaceholder
+                      }
+                      autoComplete="off"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      onChange={(e) => setApiKeyInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (
+                          activeKeySaved &&
+                          editingMainKey &&
+                          (e.key === "Escape" || e.code === "Escape")
+                        ) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          handleCancelEditMainKey();
+                          return;
+                        }
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          if (e.nativeEvent.isComposing || e.keyCode === 229) {
+                            return;
+                          }
+                          if (apiKeyInput.trim()) {
+                            void handleSaveMainKey();
+                          }
+                        }
+                      }}
+                    />
+                    {apiKeyInput.trim().length > 0 && (
+                      <button
+                        type="button"
+                        className="icon-btn ai-eye-btn"
+                        aria-pressed={showMainKey}
+                        aria-label={
+                          showMainKey
+                            ? t.settings.ai.hideKeyAria
+                            : t.settings.ai.showKeyAria
+                        }
+                        onClick={() => setShowMainKey((v) => !v)}
+                      >
+                        {showMainKey ? (
+                          <EyeOff size={13} aria-hidden="true" />
+                        ) : (
+                          <Eye size={13} aria-hidden="true" />
+                        )}
+                      </button>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    className="shortcut-record-btn ai-save-key-primary"
+                    disabled={!apiKeyInput.trim() || savingKey}
+                    onClick={() => void handleSaveMainKey()}
+                  >
+                    <span>{t.settings.ai.saveKeyBtn}</span>
+                    <span className="visually-hidden">
+                      {" "}
+                      ({t.settings.ai.apiKeyLabel})
+                    </span>
+                  </button>
+                  {activeKeySaved && editingMainKey && (
+                    <button
+                      type="button"
+                      className="shortcut-record-btn ai-key-subbtn"
+                      disabled={savingKey}
+                      onClick={handleCancelEditMainKey}
+                    >
+                      <span>{t.settings.ai.cancelEditKeyBtn}</span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <p className="field-hint ai-privacy-note">
+              {t.settings.ai.privacyNote}
+            </p>
           </div>
 
+          {/* Cell 3: Model Selector + Optional Custom ID Input */}
+          <div className="settings-cell settings-cell-stack">
+            <div className="field">
+              <label htmlFor={modelSelectId} className="field-label">
+                {t.settings.ai.modelLabel}
+              </label>
+              <select
+                id={modelSelectId}
+                name="model_preset"
+                className="brand-select"
+                value={mainSelectValue}
+                aria-describedby={
+                  matchedMainPreset?.hint && !showCustomMainModelInput
+                    ? modelHintId
+                    : undefined
+                }
+                onChange={(e) => {
+                  const chosen = e.target.value;
+                  if (chosen === CUSTOM_MODEL_SENTINEL) {
+                    setForceCustomMainModel(true);
+                  } else {
+                    setForceCustomMainModel(false);
+                    updateActiveModel(chosen, true);
+                  }
+                }}
+              >
+                <button type="button">
+                  {createElement("selectedcontent")}
+                </button>
+                {mainModelPresets.map((p) => (
+                  <option key={p.value} value={p.value}>
+                    {p.label}
+                  </option>
+                ))}
+                <option value={CUSTOM_MODEL_SENTINEL}>
+                  {t.settings.ai.modelCustomOption}
+                </option>
+              </select>
+              {matchedMainPreset?.hint && !showCustomMainModelInput && (
+                <span id={modelHintId} className="field-hint ai-model-hint">
+                  {matchedMainPreset.hint}
+                </span>
+              )}
+              {showCustomMainModelInput && (
+                <div className="ai-custom-model-box">
+                  <label htmlFor={modelInputId} className="field-label">
+                    {t.settings.ai.customModelInputLabel}
+                  </label>
+                  <input
+                    id={modelInputId}
+                    name="model_name"
+                    type="text"
+                    required
+                    className="text-input"
+                    value={activeModelValue}
+                    placeholder={t.settings.ai.customModelPlaceholder}
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    onChange={(e) => updateActiveModel(e.target.value, false)}
+                    onKeyDown={handleBlurCommitInput}
+                    onBlur={() => {
+                      if (activeModelValue.trim()) {
+                        void persistAiSettings(draft);
+                      }
+                    }}
+                  />
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Cell 4 (Conditional): Custom Direct Audio Input Toggle */}
           {draft.provider === "custom_openai" && (
-            <div className="dsp-toggle-row ai-inline-toggle">
-              <div className="dsp-toggle-copy">
+            <div className="settings-cell settings-cell-toggle">
+              <div className="settings-toggle-copy">
                 <label
                   htmlFor={customAudioId}
                   className="settings-toggle-title"
@@ -954,9 +1026,9 @@ export function AiSettingsPanel({
             </div>
           )}
 
-          {/* Secondary Whisper-Compatible STT Section (Claude or non-audio Custom) */}
+          {/* Cell 5 (Conditional): Secondary Whisper-Compatible STT Section */}
           {needsSttSection && (
-            <div className="ai-stt-subbox">
+            <div className="settings-cell settings-cell-stack">
               <span className="ai-subbox-heading">
                 {t.settings.ai.sttSectionTitle}
               </span>
@@ -1025,6 +1097,9 @@ export function AiSettingsPanel({
                     }
                   }}
                 >
+                  <button type="button">
+                    {createElement("selectedcontent")}
+                  </button>
                   {sttModelPresets.map((p) => (
                     <option key={p.value} value={p.value}>
                       {p.label}
@@ -1066,49 +1141,57 @@ export function AiSettingsPanel({
                 )}
               </div>
 
-              {keyStatus.stt && !editingSttKey ? (
-                <div className="ai-key-status-row">
-                  <div className="voice-enroll-status">
-                    <CheckCircle2
-                      size={13}
-                      className="voice-enroll-check"
-                      aria-hidden="true"
-                    />
-                    <span>{t.settings.ai.sttKeyConfiguredStatus}</span>
-                  </div>
-                  <div className="ai-key-status-actions">
-                    <button
-                      ref={sttEditBtnRef}
-                      type="button"
-                      className="shortcut-record-btn"
-                      disabled={savingKey}
-                      onClick={handleStartEditSttKey}
-                    >
-                      <span>{t.settings.ai.changeKeyBtn}</span>
-                      <span className="visually-hidden">
-                        {" "}
-                        ({t.settings.ai.sttKeyLabel})
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      className="shortcut-record-btn ai-key-subbtn"
-                      disabled={savingKey}
-                      onClick={() => void handleClearKey("stt")}
-                    >
-                      <span>{t.settings.ai.clearKeyBtn}</span>
-                      <span className="visually-hidden">
-                        {" "}
-                        ({t.settings.ai.sttKeyLabel})
-                      </span>
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <div className="field">
+              <div className="field ai-key-field">
+                {keyStatus.stt && !editingSttKey ? (
+                  <span className="field-label">
+                    {t.settings.ai.sttKeyLabel}
+                  </span>
+                ) : (
                   <label htmlFor={sttKeyId} className="field-label">
                     {t.settings.ai.sttKeyLabel}
                   </label>
+                )}
+                {keyStatus.stt && !editingSttKey ? (
+                  <div className="ai-key-status-row">
+                    <div className="voice-enroll-status">
+                      <CheckCircle2
+                        size={13}
+                        className="voice-enroll-check"
+                        aria-hidden="true"
+                      />
+                      <span className="ai-key-status-text">
+                        {t.settings.ai.sttKeyConfiguredStatus}
+                      </span>
+                    </div>
+                    <div className="ai-key-status-actions">
+                      <button
+                        ref={sttEditBtnRef}
+                        type="button"
+                        className="shortcut-record-btn"
+                        disabled={savingKey}
+                        onClick={handleStartEditSttKey}
+                      >
+                        <span>{t.settings.ai.changeKeyBtn}</span>
+                        <span className="visually-hidden">
+                          {" "}
+                          ({t.settings.ai.sttKeyLabel})
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="shortcut-record-btn ai-key-subbtn"
+                        disabled={savingKey}
+                        onClick={() => void handleClearKey("stt")}
+                      >
+                        <span>{t.settings.ai.clearKeyBtn}</span>
+                        <span className="visually-hidden">
+                          {" "}
+                          ({t.settings.ai.sttKeyLabel})
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                ) : (
                   <div className="ai-secret-row">
                     <div className="ai-secret-input-wrap">
                       <input
@@ -1198,304 +1281,336 @@ export function AiSettingsPanel({
                       </button>
                     )}
                   </div>
-                </div>
-              )}
+                )}
+              </div>
             </div>
           )}
 
-          {/* Connection Test Action */}
-          <div className="ai-conn-actions">
-            <button
-              type="button"
-              className="btn"
-              disabled={testingConn || savingConn}
-              onClick={() => void handleTestConnection()}
-            >
-              {testingConn ? (
-                <progress
-                  className="loading-spinner"
-                  aria-label={t.settings.ai.testingBtn}
-                />
-              ) : (
-                <PlugZap size={13} aria-hidden="true" />
-              )}
-              <span>
-                {testingConn ? t.settings.ai.testingBtn : t.settings.ai.testBtn}
-              </span>
-            </button>
+          {/* Cell 6: Connection Test Action + Banner */}
+          <div className="settings-cell settings-cell-stack">
+            <div className="ai-conn-actions">
+              <button
+                type="button"
+                className="btn"
+                disabled={testingConn || savingConn}
+                onClick={() => void handleTestConnection()}
+              >
+                {testingConn ? (
+                  <progress
+                    className="loading-spinner"
+                    aria-label={t.settings.ai.testingBtn}
+                  />
+                ) : (
+                  <PlugZap size={13} aria-hidden="true" />
+                )}
+                <span>
+                  {testingConn
+                    ? t.settings.ai.testingBtn
+                    : t.settings.ai.testBtn}
+                </span>
+              </button>
+            </div>
+
+            {banner && (
+              <div
+                className={`ai-conn-banner ${
+                  banner.ok ? "success-banner" : "error-banner"
+                }`}
+                role={banner.ok ? "status" : "alert"}
+              >
+                {banner.ok ? (
+                  <CheckCircle2
+                    size={13}
+                    className="ai-conn-banner-icon"
+                    aria-hidden="true"
+                  />
+                ) : (
+                  <TriangleAlert
+                    size={13}
+                    className="ai-conn-banner-icon"
+                    aria-hidden="true"
+                  />
+                )}
+                <span className="ai-conn-banner-text">{banner.text}</span>
+              </div>
+            )}
           </div>
-
-          {banner && (
-            <div
-              className={banner.ok ? "success-banner" : "error-banner"}
-              role={banner.ok ? "status" : "alert"}
-            >
-              {banner.ok ? (
-                <CheckCircle2
-                  size={13}
-                  aria-hidden="true"
-                  style={{
-                    verticalAlign: "text-bottom",
-                    marginInlineEnd: "0.3rem",
-                  }}
-                />
-              ) : (
-                <TriangleAlert
-                  size={13}
-                  aria-hidden="true"
-                  style={{
-                    verticalAlign: "text-bottom",
-                    marginInlineEnd: "0.3rem",
-                  }}
-                />
-              )}
-              {banner.text}
-            </div>
-          )}
         </div>
       </form>
 
-      {/* Behavior & Vocabulary Options */}
-      <div className="settings-group">
-        <span className="settings-group-label">
+      {/* 3. Behavior Group Card */}
+      <section
+        className="settings-section"
+        aria-labelledby={behaviorHeadingId}
+      >
+        <h3 id={behaviorHeadingId} className="settings-section-heading">
           {t.settings.ai.behaviorGroup}
-        </span>
-
-        <div className="settings-toggle-row">
-          <div className="settings-toggle-copy">
-            <label htmlFor={muteVirtId} className="settings-toggle-title">
-              {t.settings.ai.muteVirtTitle}
-            </label>
-            <span id={muteVirtHintId} className="field-hint">
-              {t.settings.ai.muteVirtHint}
-            </span>
-          </div>
-          <input
-            id={muteVirtId}
-            name="mute_virtual_during_dictation"
-            type="checkbox"
-            role={supportsNativeSwitch ? undefined : "switch"}
-            className="nc-toggle compact"
-            checked={draft.mute_virtual_during_dictation}
-            aria-describedby={muteVirtHintId}
-            onChange={(e) => {
-              const next = {
-                ...draft,
-                mute_virtual_during_dictation: e.currentTarget.checked,
-              };
-              void persistAiSettings(next);
-            }}
-            {...({ switch: "" } as Record<string, string>)}
-          />
-        </div>
-
-        <div className="settings-toggle-row">
-          <div className="settings-toggle-copy">
-            <label htmlFor={autoPasteId} className="settings-toggle-title">
-              {t.settings.ai.autoPasteTitle}
-            </label>
-            <span id={autoPasteHintId} className="field-hint">
-              {t.settings.ai.autoPasteHint}
-            </span>
-          </div>
-          <input
-            id={autoPasteId}
-            name="auto_paste"
-            type="checkbox"
-            role={supportsNativeSwitch ? undefined : "switch"}
-            className="nc-toggle compact"
-            checked={draft.auto_paste}
-            aria-describedby={autoPasteHintId}
-            onChange={(e) => {
-              const next = { ...draft, auto_paste: e.currentTarget.checked };
-              void persistAiSettings(next);
-            }}
-            {...({ switch: "" } as Record<string, string>)}
-          />
-        </div>
-
-        <div className="settings-toggle-row">
-          <div className="settings-toggle-copy">
-            <label htmlFor={floatCardId} className="settings-toggle-title">
-              {t.settings.ai.floatingCardTitle}
-            </label>
-            <span id={floatCardHintId} className="field-hint">
-              {t.settings.ai.floatingCardHint}
-            </span>
-          </div>
-          <input
-            id={floatCardId}
-            name="floating_card_enabled"
-            type="checkbox"
-            role={supportsNativeSwitch ? undefined : "switch"}
-            className="nc-toggle compact"
-            checked={draft.floating_card_enabled}
-            aria-describedby={floatCardHintId}
-            onChange={(e) => {
-              const next = {
-                ...draft,
-                floating_card_enabled: e.currentTarget.checked,
-              };
-              void persistAiSettings(next);
-            }}
-            {...({ switch: "" } as Record<string, string>)}
-          />
-        </div>
-
-        <fieldset className="segmented-fieldset">
-          <legend className="fieldset-legend">
-            {t.settings.ai.replayLegend}
-          </legend>
-          <div className="segmented-grid">
-            {(
-              [
-                [0, t.settings.ai.replayOff],
-                [1, t.settings.ai.replay1Min],
-                [3, t.settings.ai.replay3Min],
-              ] as const
-            ).map(([mins, label]) => {
-              const rId = `${uid}-replay-${mins}`;
-              return (
-                <label
-                  key={mins}
-                  htmlFor={rId}
-                  className={`seg-option ${
-                    draft.replay_buffer_minutes === mins ? "is-selected" : ""
-                  }`}
-                >
-                  <input
-                    id={rId}
-                    type="radio"
-                    name="replay_buffer_minutes"
-                    className="visually-hidden"
-                    checked={draft.replay_buffer_minutes === mins}
-                    onChange={() => {
-                      const next = { ...draft, replay_buffer_minutes: mins };
-                      void persistAiSettings(next);
-                    }}
-                  />
-                  <span>{label}</span>
-                </label>
-              );
-            })}
-          </div>
-        </fieldset>
-
-        <div className="ai-provider-card">
-          <div className="field">
-            <span
-              id={dictGroupHeadingId}
-              className="settings-toggle-title ai-field-heading"
-            >
-              {t.settings.ai.dictLabel}
-            </span>
-            <span id={dictHintId} className="field-hint">
-              {t.settings.ai.dictHint}
-            </span>
-            <form
-              className="ai-dict-grid-form"
-              aria-labelledby={dictGroupHeadingId}
-              aria-describedby={dictHintId}
-              onSubmit={handleAddDictTerm}
-            >
-              <div className="ai-dict-col">
-                <label htmlFor={dictWordId} className="field-label">
-                  {t.settings.ai.dictWordLabel}
-                </label>
-                <input
-                  ref={dictWordRef}
-                  id={dictWordId}
-                  name="dict_word"
-                  type="text"
-                  className="text-input"
-                  value={dictWordInput}
-                  placeholder={t.settings.ai.dictWordPlaceholder}
-                  enterKeyHint="done"
-                  onChange={(e) => setDictWordInput(e.target.value)}
-                  onKeyDown={handleDictKeyDown}
-                />
-              </div>
-              <div className="ai-dict-col">
-                <label htmlFor={dictReadingId} className="field-label">
-                  {t.settings.ai.dictReadingLabel}
-                </label>
-                <input
-                  id={dictReadingId}
-                  name="dict_reading"
-                  type="text"
-                  className="text-input"
-                  value={dictReadingInput}
-                  placeholder={t.settings.ai.dictReadingPlaceholder}
-                  enterKeyHint="done"
-                  onChange={(e) => setDictReadingInput(e.target.value)}
-                  onKeyDown={handleDictKeyDown}
-                />
-              </div>
-              <button
-                type="submit"
-                className="shortcut-record-btn ai-dict-submit-btn"
-                disabled={!dictWordInput.trim()}
-              >
-                <Plus size={12} aria-hidden="true" />
-                <span>{t.settings.ai.dictAddBtn}</span>
-              </button>
-            </form>
-
-            {dictTerms.length > 0 ? (
-              <ul role="list" className="ai-dict-tag-list">
-                {dictTerms.map((term) => (
-                  <li key={term} className="ai-dict-tag">
-                    <span className="ai-dict-tag-text">{term}</span>
-                    <button
-                      type="button"
-                      className="ai-dict-tag-remove"
-                      aria-label={t.settings.ai.dictRemoveAria(term)}
-                      onClick={() => handleRemoveDictTerm(term)}
-                    >
-                      <X size={11} aria-hidden="true" />
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            ) : (
-              <span className="field-hint ai-dict-empty">
-                {t.settings.ai.dictEmptyHint}
+        </h3>
+        <div className="settings-group-card">
+          <div className="settings-cell settings-cell-toggle">
+            <div className="settings-toggle-copy">
+              <label htmlFor={muteVirtId} className="settings-toggle-title">
+                {t.settings.ai.muteVirtTitle}
+              </label>
+              <span id={muteVirtHintId} className="field-hint">
+                {t.settings.ai.muteVirtHint}
               </span>
-            )}
-          </div>
-
-          <div className="field ai-prompt-divider">
-            <label
-              htmlFor={promptInputId}
-              className="settings-toggle-title ai-field-heading"
-            >
-              {t.settings.ai.customPromptLabel}
-            </label>
-            <span id={promptHintId} className="field-hint">
-              {t.settings.ai.customPromptHint}
-            </span>
-            <textarea
-              id={promptInputId}
-              name="custom_prompt"
-              rows={2}
-              className="text-input ai-textarea"
-              value={draft.custom_prompt}
-              placeholder={t.settings.ai.customPromptPlaceholder}
-              aria-describedby={promptHintId}
-              onChange={(e) =>
-                setDraft({ ...draft, custom_prompt: e.target.value })
-              }
-              onBlur={() => {
-                if (draft.custom_prompt !== ai.custom_prompt) {
-                  void persistAiSettings(draft);
-                }
+            </div>
+            <input
+              id={muteVirtId}
+              name="mute_virtual_during_dictation"
+              type="checkbox"
+              role={supportsNativeSwitch ? undefined : "switch"}
+              className="nc-toggle compact"
+              checked={draft.mute_virtual_during_dictation}
+              aria-describedby={muteVirtHintId}
+              onChange={(e) => {
+                const next = {
+                  ...draft,
+                  mute_virtual_during_dictation: e.currentTarget.checked,
+                };
+                void persistAiSettings(next);
               }}
+              {...({ switch: "" } as Record<string, string>)}
             />
           </div>
-        </div>
 
-        <p className="field-hint">{t.settings.ai.privacyNote}</p>
-      </div>
+          <div className="settings-cell settings-cell-toggle">
+            <div className="settings-toggle-copy">
+              <label htmlFor={autoPasteId} className="settings-toggle-title">
+                {t.settings.ai.autoPasteTitle}
+              </label>
+              <span id={autoPasteHintId} className="field-hint">
+                {t.settings.ai.autoPasteHint}
+              </span>
+            </div>
+            <input
+              id={autoPasteId}
+              name="auto_paste"
+              type="checkbox"
+              role={supportsNativeSwitch ? undefined : "switch"}
+              className="nc-toggle compact"
+              checked={draft.auto_paste}
+              aria-describedby={autoPasteHintId}
+              onChange={(e) => {
+                const next = { ...draft, auto_paste: e.currentTarget.checked };
+                void persistAiSettings(next);
+              }}
+              {...({ switch: "" } as Record<string, string>)}
+            />
+          </div>
+
+          <div className="settings-cell settings-cell-toggle">
+            <div className="settings-toggle-copy">
+              <label htmlFor={floatCardId} className="settings-toggle-title">
+                {t.settings.ai.floatingCardTitle}
+              </label>
+              <span id={floatCardHintId} className="field-hint">
+                {t.settings.ai.floatingCardHint}
+              </span>
+            </div>
+            <input
+              id={floatCardId}
+              name="floating_card_enabled"
+              type="checkbox"
+              role={supportsNativeSwitch ? undefined : "switch"}
+              className="nc-toggle compact"
+              checked={draft.floating_card_enabled}
+              aria-describedby={floatCardHintId}
+              onChange={(e) => {
+                const next = {
+                  ...draft,
+                  floating_card_enabled: e.currentTarget.checked,
+                };
+                void persistAiSettings(next);
+              }}
+              {...({ switch: "" } as Record<string, string>)}
+            />
+          </div>
+
+          <div className="settings-cell settings-cell-stack">
+            <fieldset className="segmented-fieldset settings-cell-fieldset">
+              <legend className="fieldset-legend settings-cell-legend">
+                {t.settings.ai.replayLegend}
+              </legend>
+              <div className="segmented-grid">
+                {(
+                  [
+                    [0, t.settings.ai.replayOff],
+                    [1, t.settings.ai.replay1Min],
+                    [3, t.settings.ai.replay3Min],
+                  ] as const
+                ).map(([mins, label]) => {
+                  const rId = `${uid}-replay-${mins}`;
+                  return (
+                    <label
+                      key={mins}
+                      htmlFor={rId}
+                      className={`seg-option ${
+                        draft.replay_buffer_minutes === mins
+                          ? "is-selected"
+                          : ""
+                      }`}
+                    >
+                      <input
+                        id={rId}
+                        type="radio"
+                        name="replay_buffer_minutes"
+                        className="visually-hidden"
+                        checked={draft.replay_buffer_minutes === mins}
+                        onChange={() => {
+                          const next = {
+                            ...draft,
+                            replay_buffer_minutes: mins,
+                          };
+                          void persistAiSettings(next);
+                        }}
+                      />
+                      <span>{label}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            </fieldset>
+          </div>
+        </div>
+      </section>
+
+      {/* 4. Custom Vocabulary & Instructions (Collapsed by Default) */}
+      <section
+        className="settings-section"
+        aria-label={t.settings.ai.vocabSectionTitle}
+      >
+        <details
+          ref={setVocabDetailsRef}
+          className="settings-group-card settings-disclosure-card"
+        >
+          <summary
+            ref={vocabSummaryRef}
+            className="settings-disclosure-summary"
+          >
+            <span className="settings-disclosure-title">
+              {t.settings.ai.vocabSectionTitle}
+            </span>
+            <span className="settings-count-pill">
+              {t.settings.ai.vocabCountBadge(dictTerms.length)}
+            </span>
+          </summary>
+
+          <div className="settings-disclosure-body">
+            <div className="settings-cell settings-cell-stack">
+              <span
+                id={dictGroupHeadingId}
+                className="settings-toggle-title ai-field-heading"
+              >
+                {t.settings.ai.dictLabel}
+              </span>
+              <span id={dictHintId} className="field-hint">
+                {t.settings.ai.dictHint}
+              </span>
+              <form
+                className="ai-dict-grid-form"
+                aria-labelledby={dictGroupHeadingId}
+                aria-describedby={dictHintId}
+                onSubmit={handleAddDictTerm}
+              >
+                <div className="ai-dict-col">
+                  <label htmlFor={dictWordId} className="field-label">
+                    {t.settings.ai.dictWordLabel}
+                  </label>
+                  <input
+                    ref={dictWordRef}
+                    id={dictWordId}
+                    name="dict_word"
+                    type="text"
+                    className="text-input"
+                    value={dictWordInput}
+                    placeholder={t.settings.ai.dictWordPlaceholder}
+                    enterKeyHint="done"
+                    onChange={(e) => setDictWordInput(e.target.value)}
+                    onKeyDown={handleDictKeyDown}
+                  />
+                </div>
+                <div className="ai-dict-col">
+                  <label htmlFor={dictReadingId} className="field-label">
+                    {t.settings.ai.dictReadingLabel}
+                  </label>
+                  <input
+                    id={dictReadingId}
+                    name="dict_reading"
+                    type="text"
+                    className="text-input"
+                    value={dictReadingInput}
+                    placeholder={t.settings.ai.dictReadingPlaceholder}
+                    enterKeyHint="done"
+                    onChange={(e) => setDictReadingInput(e.target.value)}
+                    onKeyDown={handleDictKeyDown}
+                  />
+                </div>
+                <button
+                  type="submit"
+                  className="shortcut-record-btn ai-dict-submit-btn"
+                  disabled={!dictWordInput.trim()}
+                >
+                  <Plus size={12} aria-hidden="true" />
+                  <span>{t.settings.ai.dictAddBtn}</span>
+                </button>
+              </form>
+
+              {dictTerms.length > 0 ? (
+                <ul role="list" className="ai-dict-tag-list">
+                  {dictTerms.map((term) => (
+                    <li key={term} className="ai-dict-tag">
+                      <span className="ai-dict-tag-text">{term}</span>
+                      <button
+                        type="button"
+                        className="ai-dict-tag-remove"
+                        aria-label={t.settings.ai.dictRemoveAria(term)}
+                        onClick={() => handleRemoveDictTerm(term)}
+                      >
+                        <X size={11} aria-hidden="true" />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <span className="field-hint ai-dict-empty">
+                  {t.settings.ai.dictEmptyHint}
+                </span>
+              )}
+            </div>
+
+            <div className="settings-cell settings-cell-stack">
+              <label
+                htmlFor={promptInputId}
+                className="settings-toggle-title ai-field-heading"
+              >
+                {t.settings.ai.customPromptLabel}
+              </label>
+              <span id={promptHintId} className="field-hint">
+                {t.settings.ai.customPromptHint}
+              </span>
+              <textarea
+                id={promptInputId}
+                name="custom_prompt"
+                rows={2}
+                className="text-input ai-textarea"
+                value={draft.custom_prompt}
+                placeholder={t.settings.ai.customPromptPlaceholder}
+                aria-describedby={promptHintId}
+                onChange={(e) =>
+                  setDraft({ ...draft, custom_prompt: e.target.value })
+                }
+                onBlur={() => {
+                  if (draft.custom_prompt !== ai.custom_prompt) {
+                    void persistAiSettings(draft);
+                  }
+                }}
+              />
+            </div>
+          </div>
+        </details>
+      </section>
     </div>
   );
 }

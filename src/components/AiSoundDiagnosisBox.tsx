@@ -1,13 +1,6 @@
-import { useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import {
-  Check,
-  CheckCircle2,
-  Sparkles,
-  TriangleAlert,
-  WandSparkles,
-  X,
-} from "lucide-react";
+import { Check, CheckCircle2, TriangleAlert, X } from "lucide-react";
 import type { UiMessages } from "../i18n";
 import type { SoundDiagnosisResult, SoundRecommendedParams } from "../types";
 import { AiSoundDiagLiveProgress } from "./LiveTelemetryWidgets";
@@ -76,6 +69,7 @@ export function AiSoundDiagnosisBox({
 }) {
   const uid = useId();
   const progressId = `${uid}-ai-diag-progress`;
+  const analyzingProgressId = `${uid}-ai-diag-analyzing`;
 
   const [phase, setPhase] = useState<"idle" | "recording" | "analyzing">(
     "idle"
@@ -84,14 +78,31 @@ export function AiSoundDiagnosisBox({
   const [baseline, setBaseline] = useState<SoundRecommendedParams | null>(null);
   const [applied, setApplied] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const runSeqRef = useRef<number>(0);
+  const analyzeTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (analyzeTimerRef.current !== null) {
+        window.clearTimeout(analyzeTimerRef.current);
+      }
+    };
+  }, []);
 
   const handleStartDiagnosis = async () => {
+    const seq = ++runSeqRef.current;
+    if (analyzeTimerRef.current !== null) {
+      window.clearTimeout(analyzeTimerRef.current);
+      analyzeTimerRef.current = null;
+    }
     setError(null);
     setApplied(false);
     const snapshot = { ...currentParams };
     setPhase("recording");
 
-    const analyzeSwitchTimer = window.setTimeout(() => {
+    analyzeTimerRef.current = window.setTimeout(() => {
+      analyzeTimerRef.current = null;
+      if (runSeqRef.current !== seq) return;
       setPhase((cur) => (cur === "recording" ? "analyzing" : cur));
     }, 5150);
 
@@ -99,26 +110,37 @@ export function AiSoundDiagnosisBox({
       const diag = await invoke<SoundDiagnosisResult>(
         "run_ai_sound_diagnosis"
       );
+      if (runSeqRef.current !== seq) return;
       setBaseline(snapshot);
       setResult(diag);
     } catch (err) {
+      if (runSeqRef.current !== seq) return;
       const msg = String(err);
       if (!msg.includes(CANCELLED_TOKEN)) {
         setError(msg);
       }
     } finally {
-      window.clearTimeout(analyzeSwitchTimer);
-      setPhase("idle");
+      if (analyzeTimerRef.current !== null) {
+        window.clearTimeout(analyzeTimerRef.current);
+        analyzeTimerRef.current = null;
+      }
+      if (runSeqRef.current === seq) {
+        setPhase("idle");
+      }
     }
   };
 
   const handleCancel = async () => {
+    runSeqRef.current += 1;
+    if (analyzeTimerRef.current !== null) {
+      window.clearTimeout(analyzeTimerRef.current);
+      analyzeTimerRef.current = null;
+    }
+    setPhase("idle");
     try {
       await invoke("cancel_ai_sound_diagnosis");
     } catch {
       // Ignore cancel error
-    } finally {
-      setPhase("idle");
     }
   };
 
@@ -142,26 +164,22 @@ export function AiSoundDiagnosisBox({
     (result!.already_optimal || (!applied && diffTags.length === 0));
 
   return (
-    <div className="ai-diag-section">
+    <div className="sheet-cell ai-diag-section">
       <div className="ai-diag-header">
-        <div className="ai-diag-title-wrap">
-          <Sparkles size={13} aria-hidden="true" />
-          <span className="ai-diag-title">{t.micTest.aiDiag.heading}</span>
-        </div>
+        <span className="ai-diag-title">{t.micTest.aiDiag.heading}</span>
         {phase === "idle" ? (
           <button
             type="button"
-            className="shortcut-record-btn"
+            className="sheet-btn"
             disabled={!streamRunning}
             onClick={() => void handleStartDiagnosis()}
           >
-            <WandSparkles size={12} aria-hidden="true" />
             <span>{t.micTest.aiDiag.startBtn}</span>
           </button>
         ) : (
           <button
             type="button"
-            className="shortcut-record-btn"
+            className="sheet-btn"
             onClick={() => void handleCancel()}
           >
             <X size={12} aria-hidden="true" />
@@ -179,40 +197,37 @@ export function AiSoundDiagnosisBox({
       )}
 
       {phase === "analyzing" && (
-        <div className="ai-diag-progress-box">
-          <span className="voice-enroll-prompt">
-            {t.micTest.aiDiag.analyzingPrompt}
-          </span>
+        <div className="ai-diag-progress-box" role="status">
+          <div className="slider-top">
+            <label htmlFor={analyzingProgressId} className="voice-enroll-prompt">
+              {t.micTest.aiDiag.analyzingPrompt}
+            </label>
+          </div>
           <progress
+            id={analyzingProgressId}
             className="update-progress"
             aria-label={t.micTest.aiDiag.analyzingPrompt}
           />
+          <span className="field-hint ai-diag-subhint">
+            {t.micTest.aiDiag.recordingHint}
+          </span>
         </div>
       )}
 
       {error && (
-        <div className="error-banner" role="alert">
-          <TriangleAlert
-            size={13}
-            aria-hidden="true"
-            style={{
-              verticalAlign: "text-bottom",
-              marginInlineEnd: "0.3rem",
-            }}
-          />
-          {error}
+        <div className="sheet-inline-error" role="alert">
+          <TriangleAlert size={13} aria-hidden="true" />
+          <span>{error}</span>
         </div>
       )}
 
       {phase === "idle" && result && (
-        <div className="ai-diag-result-card" role="status">
-          <div className="ai-diag-result-meta">
-            <span className="ai-diag-mode-pill">
-              {result.used_native_audio
-                ? t.micTest.aiDiag.nativeAudioBadge
-                : t.micTest.aiDiag.telemetryBadge}
-            </span>
-            <span className="ai-diag-model-name">{result.model_used}</span>
+        <div className="ai-diag-result-flat" role="status">
+          <div className="sheet-plain-meta">
+            {result.used_native_audio
+              ? t.micTest.aiDiag.nativeAudioBadge
+              : t.micTest.aiDiag.telemetryBadge}{" "}
+            · {result.model_used}
           </div>
 
           <p className="ai-diag-summary">{result.summary}</p>
@@ -239,24 +254,18 @@ export function AiSoundDiagnosisBox({
               <span className="ai-diag-rec-label">
                 {t.micTest.aiDiag.recommendedLabel}
               </span>
-              <div className="ai-diag-tags">
+              <ul className="sheet-diag-diff-list">
                 {diffTags.map((tag) => (
-                  <span key={tag} className="ai-param-tag">
-                    {tag}
-                  </span>
+                  <li key={tag}>{tag}</li>
                 ))}
-              </div>
+              </ul>
 
               <button
                 type="button"
-                className={`btn ${applied ? "" : "primary"}`}
+                className={`sheet-btn ${applied ? "" : "primary"}`}
                 onClick={() => void handleApply()}
               >
-                {applied ? (
-                  <Check size={13} aria-hidden="true" />
-                ) : (
-                  <WandSparkles size={13} aria-hidden="true" />
-                )}
+                {applied && <Check size={13} aria-hidden="true" />}
                 <span>
                   {applied
                     ? t.micTest.aiDiag.appliedBtn

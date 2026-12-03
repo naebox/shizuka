@@ -47,7 +47,7 @@ Get the latest installers from **[GitHub Releases](https://github.com/naebox/shi
   - Neural SNR-driven voice activity gate with smooth hysteresis and hangover hold keeps word beginnings and soft endings intact while silencing typing and room noise completely when you stop speaking.
 - **Voice Conditioning & Per-Microphone Profiles**
   - **Low-Cut Filter (65 Hz Butterworth HPF)**: Cuts desk vibrations, boom-arm thumps, and breath plosives while keeping natural vocal warmth intact.
-  - **Auto Gain Control (VAD-Gated `AGC`)**: Levels your speaking volume smoothly only while you are talking (never pumps background noise during silence) and alerts you with a `CLIP` badge if input peaks hit the limiter.
+  - **Auto Gain Control (VAD-Gated `AGC`)**: Levels your speaking volume smoothly only while you are talking (never pumps background noise during silence) and alerts you with a `Clipping` warning if input peaks hit the limiter.
   - **Per-Mic Memory**: Automatically saves and restores your tuning profile for each physical microphone you plug in.
 - **Unobtrusive Background Operation & Global Shortcuts**
   - Lives quietly in the Windows system tray or macOS menu bar with customizable global hotkeys (plus optional subtle stereo chime feedback) for **Toggle Noise Cancellation** and **Toggle Mic Mute**.

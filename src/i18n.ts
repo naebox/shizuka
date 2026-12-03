@@ -38,22 +38,34 @@ export interface UiMessages {
     stateBypass: string;
     micMutedLabel: string;
     micLiveLabel: string;
+    micInputLabel: string;
+    setMuteShortcutAria: string;
+    changeMuteShortcutAria: (shortcut: string) => string;
     unmuteBtn: string;
     muteBtn: string;
+    meterLabel: string;
+    meterAriaLabel: string;
     meterInputRaw: string;
     meterMutedSilence: string;
     meterDenoised: string;
     meterBypassRaw: string;
     meterMutedAria: string;
+    mutedAlert: string;
+    clipAlert: string;
+    bypassNotice: string;
+    reductionText: (db: number) => string;
     clipTooltip: string;
   };
   routing: {
     sectionTitle: string;
+    testOnlyNotice: string;
     statusVirtualActive: string;
     statusStandaloneTest: string;
     inputMicLabel: string;
     defaultMicOption: string;
     disconnectedSuffix: string;
+    defaultSuffix: string;
+    recommendedSuffix: string;
     virtualOutLabel: string;
     noVirtualOutOption: string;
     recommendedVirtualPrefix: string;
@@ -161,7 +173,9 @@ export interface UiMessages {
     languageLegend: string;
     languageAuto: string;
     autostartTitle: string;
+    autostartHint: (isMac: boolean) => string;
     shortcutsGroup: string;
+    shortcutsAiSubgroup: string;
     unassigned: string;
     shortcutToggleNc: string;
     shortcutToggleMute: string;
@@ -170,11 +184,7 @@ export interface UiMessages {
     shortcutSummarizeReplay: string;
     recordingPrompt: string;
     recordBtn: string;
-    recordNcContext: string;
-    recordMuteContext: string;
-    recordDictationContext: string;
-    recordCancelDictContext: string;
-    recordSummarizeReplayContext: string;
+    shortcutClickToChange: string;
     clearNcAria: string;
     clearMuteAria: string;
     clearDictationAria: string;
@@ -194,6 +204,8 @@ export interface UiMessages {
     diagSampleRate: string;
     diagInputDrops: string;
     diagOutputUnderruns: string;
+    diagCpuLoad: string;
+    diagLatency: string;
     diagCopiedBtn: string;
     diagCopyBtn: string;
     updatesGroup: string;
@@ -218,11 +230,11 @@ export interface UiMessages {
     badgeAvailable: string;
     badgeCurrent: string;
     ai: {
+      sectionGroup: string;
       entryTitle: string;
       statusOff: string;
       statusReady: (provider: string) => string;
       statusNeedsKey: (provider: string) => string;
-      openBtn: string;
       subscreenTitle: string;
       enableTitle: string;
       enableHint: string;
@@ -279,9 +291,13 @@ export interface UiMessages {
         claudeFable: string;
         claudeFableHint: string;
         customQwen9b: string;
+        customQwen9bHint: string;
         customGemma12b: string;
+        customGemma12bHint: string;
         customQwen35b: string;
+        customQwen35bHint: string;
         customLlama4: string;
+        customLlama4Hint: string;
         sttGptTranscribe: string;
         sttWhisperTurbo: string;
         sttWhisperV3: string;
@@ -312,6 +328,8 @@ export interface UiMessages {
       replayOff: string;
       replay1Min: string;
       replay3Min: string;
+      vocabSectionTitle: string;
+      vocabCountBadge: (count: number) => string;
       dictLabel: string;
       dictHint: string;
       dictWordLabel: string;
@@ -331,9 +349,14 @@ export interface UiMessages {
     dictationTitle: string;
     soloMuteBadge: string;
     assignShortcutBtn: string;
+    setDictationShortcutAria: string;
+    changeDictationShortcutAria: (shortcut: string) => string;
+    setReplayShortcutAria: string;
+    changeReplayShortcutAria: (shortcut: string) => string;
     startBtn: string;
     finishBtn: string;
     cancelBtn: string;
+    recordingControlsAria: string;
     recordingLabel: string;
     processingLabel: string;
     autoPasteHintOn: string;
@@ -399,7 +422,7 @@ export interface UiMessages {
 }
 
 const JA_MESSAGES: UiMessages = {
-  docTitle: "Shizuka — AI マイクノイズキャンセリング",
+  docTitle: "Shizuka · マイクノイズキャンセリング",
   topbar: {
     switchToLight: "ライトモードに切り替え",
     switchToDark: "ダークモードに切り替え",
@@ -418,66 +441,78 @@ const JA_MESSAGES: UiMessages = {
     waitingMicPrefix: "マイク再接続待ち：",
     waitingNamedMic: (name) => `「${name}」が接続されると自動で再開します。`,
     waitingAnyMic: "マイクが接続されると自動で再開します。",
-    reconnectingStream: "オーディオストリームを自動復旧しています...",
+    reconnectingStream: "オーディオストリームを自動復旧しています…",
   },
   hero: {
-    title: "AI ノイズキャンセリング",
+    title: "ノイズキャンセリング",
     stateOn: "ON",
     stateBypass: "スルー",
     micMutedLabel: "マイクミュート中",
     micLiveLabel: "マイク送信中",
+    micInputLabel: "マイク入力",
+    setMuteShortcutAria: "ショートカット設定（マイクミュート）",
+    changeMuteShortcutAria: (s) => `マイクミュートのショートカットを変更（現在: ${s}）`,
     unmuteBtn: "ミュート解除",
     muteBtn: "ミュート",
+    meterLabel: "音声レベル",
+    meterAriaLabel: "処理前の入力音とノイズ除去後の音声レベル",
     meterInputRaw: "処理前",
     meterMutedSilence: "ミュート中 (無音送信)",
     meterDenoised: "ノイズ除去後",
     meterBypassRaw: "スルー出力 (未処理)",
     meterMutedAria: "ミュート",
+    mutedAlert: "マイクミュート中",
+    clipAlert: "音割れ",
+    bypassNotice: "スルー（未処理）",
+    reductionText: (db) => (db >= 2 ? `低減 −${db} dB` : "低減 0 dB"),
     clipTooltip: "入力または出力がリミッターに達しました。入力ゲインを下げてください。",
   },
   routing: {
-    sectionTitle: "入出力デバイス設定",
+    sectionTitle: "入出力",
+    testOnlyNotice: "テストのみ（通話出力オフ）",
     statusVirtualActive: "仮想マイク出力中",
     statusStandaloneTest: "単体テストモード",
-    inputMicLabel: "使用する物理マイク",
-    defaultMicOption: "システム既定のマイク (自動選択)",
+    inputMicLabel: "マイク",
+    defaultMicOption: "既定のマイク（自動）",
     disconnectedSuffix: "(未接続)",
-    virtualOutLabel: "仮想マイク出力先 (会議アプリ連携)",
-    noVirtualOutOption: "出力しない (マイクテストのみ)",
+    defaultSuffix: "（既定）",
+    recommendedSuffix: "（推奨）",
+    virtualOutLabel: "出力先",
+    noVirtualOutOption: "出力しない（マイクテストのみ）",
     recommendedVirtualPrefix: "★推奨 [仮想] ",
     driverMissingTitle: "仮想マイクが未導入です（会議アプリ連携用）：",
     driverSpinnerAria: "ドライバをセットアップ中",
-    driverInstallingBtn: "公式ドライバを取得・セットアップ中...",
+    driverInstallingBtn: "公式ドライバをセットアップ中…",
     driverInstallMacBtn: "Shizuka Virtual Mic (MIT) を導入",
     driverInstallWinBtn: "仮想マイクドライバを自動インストール",
   },
   tuning: {
-    sectionTitle: "除去強度・音質チューニング",
-    aiModelLegend: "AI モデル選択",
+    sectionTitle: "音質チューニング",
+    aiModelLegend: "処理モード",
     modelStandard: "高精度",
     modelLowLatency: "超低遅延",
-    presetLegend: "ノイズ除去プリセット",
-    presetNatural: "ナチュラル",
-    presetBalanced: "バランス (推奨)",
-    presetMax: "最強 (打鍵音)",
+    presetLegend: "強さ",
+    presetNatural: "自然",
+    presetBalanced: "標準",
+    presetMax: "強め",
     attenLabel: "最大ノイズ減衰量",
     attenUnlimited: "無制限 (100 dB)",
     inputGainLabel: "マイク入力ゲイン補正",
     hpfTitle: "低音ノイズカット",
     hpfHint: "机やアームの振動、息が当たる音などの低い雑音を軽減",
-    agcTitle: "音量の自動調整",
+    agcTitle: "自動音量調整",
     agcHint: "話している間だけ、声の大きさを聞き取りやすい音量にそろえます",
     aecTitle: "エコー除去",
     aecHint: "スピーカーから聞こえる声や音をマイクが拾うのを防止",
     aecPausedInTest: "テスト中停止",
-    aecActiveWithErle: (erleDb) => `稼働中 -${erleDb}dB`,
+    aecActiveWithErle: (erleDb) => `稼働中 −${erleDb} dB`,
     aecActive: "稼働中",
     aecStandby: "待機中",
     aecSpeakerLabel: "使用中のスピーカー",
-    aecDefaultSpeakerOption: "システム既定のスピーカー (自動選択)",
+    aecDefaultSpeakerOption: "既定のスピーカー（自動）",
     aecMacPermissionHint:
       "初回有効化時のみ macOS のシステム音声録音の許可が必要です（macOS 14.2+）",
-    vadTitle: "話していない時は自動ミュート",
+    vadTitle: "無音時の自動消音",
     vadStandby: "待機",
     vadSpeaking: "話し中",
     vadMuted: "消音中",
@@ -490,7 +525,7 @@ const JA_MESSAGES: UiMessages = {
     voiceGateLearningPct: (pct) => `学習中 ${pct}%`,
     voiceGateLearning: "声を学習中",
     voiceGateBlocking: "周囲を消音中",
-    voiceEnrolledStatus: "あなたの声を記憶済み",
+    voiceEnrolledStatus: "声の特徴を記憶済み",
     voiceRelearnBtn: "覚え直す",
     voiceAutoLearnPrompt: "普段通りに話すと自動で声を覚えます",
     voiceAutoLearnHint:
@@ -512,8 +547,8 @@ const JA_MESSAGES: UiMessages = {
     meterLabel: "マイクテスト音量レベル",
     stoppedAria: "停止中",
     modeLegend: "マイクテストの音声モード",
-    modeDenoised: "ノイズ除去",
-    modeRaw: "生音声",
+    modeDenoised: "除去後",
+    modeRaw: "原音",
     volumeLabel: "マイクテスト出力音量",
     speakerLabel: "テスト再生用スピーカー / ヘッドホン",
     defaultSpeakerOption: "既定のスピーカー / ヘッドホン",
@@ -522,15 +557,15 @@ const JA_MESSAGES: UiMessages = {
       hint: "5秒間普段通りに話すと、AI が音質やノイズ感を聴いて最適な設定を提案します",
       startBtn: "5秒話して診断する",
       cancelBtn: "キャンセル",
-      recordingPrompt: "普段通りに話してください（5秒間録音中）...",
-      recordingHint: "録音データはこの診断リクエスト以外には保存されません",
-      analyzingPrompt: "AI が音声と設定バランスを分析しています...",
+      recordingPrompt: "普段通りに話してください（5秒録音）",
+      recordingHint: "録音データはこの診断以外には保存されません",
+      analyzingPrompt: "AI が音声と設定バランスを分析しています…",
       nativeAudioBadge: "実音声ヒアリング診断",
       telemetryBadge: "音響メトリクス診断",
       optimalStatus: "現在の設定で最適です（変更不要）",
       recommendedLabel: "推奨される調整項目",
       applyBtn: "推奨設定をワンクリック適用",
-      appliedBtn: "現在のマイク設定に適用しました",
+      appliedBtn: "適用済み",
       gainDiffTag: (cur, next) => `入力ゲイン ${cur} → ${next} dB`,
       attenDiffTag: (cur, next) => `減衰上限 ${cur} → ${next} dB`,
       hpfDiffTag: (cur, next) =>
@@ -546,8 +581,8 @@ const JA_MESSAGES: UiMessages = {
     },
   },
   footer: {
-    closeRunsInBackground: "[×] でバックグラウンド動作",
-    quitBtn: "アプリを終了",
+    closeRunsInBackground: "閉じてもバックグラウンドで動作",
+    quitBtn: "終了",
   },
   settings: {
     title: "アプリ設定",
@@ -555,57 +590,57 @@ const JA_MESSAGES: UiMessages = {
     generalGroup: "一般",
     languageLegend: "表示言語",
     languageAuto: "自動",
-    autostartTitle: "OS 起動時にバックグラウンドで自動起動",
-    shortcutsGroup: "グローバルショートカット・操作音",
+    autostartTitle: "ログイン時に自動起動",
+    autostartHint: (isMac) =>
+      `${isMac ? "メニューバー" : "通知領域"}に常駐して起動します`,
+    shortcutsGroup: "ショートカット",
+    shortcutsAiSubgroup: "AI アシスト",
     unassigned: "未割当",
-    shortcutToggleNc: "ノイズ除去 ON / OFF",
+    shortcutToggleNc: "ノイズ除去",
     shortcutToggleMute: "マイクミュート",
-    shortcutToggleDictation: "AI 音声入力（開始 / 完了）",
-    shortcutCancelDictation: "AI 音声入力をキャンセル",
-    shortcutSummarizeReplay: "直近の会話を要約・翻訳",
-    recordingPrompt: "キーを入力 (Esc取消)",
+    shortcutToggleDictation: "音声入力",
+    shortcutCancelDictation: "音声入力をキャンセル",
+    shortcutSummarizeReplay: "聞き逃し要約",
+    recordingPrompt: "キーを入力 (Esc)",
     recordBtn: "設定",
-    recordNcContext: "（ノイズ除去 ON/OFF）",
-    recordMuteContext: "（マイクミュート）",
-    recordDictationContext: "（AI 音声入力の開始・完了）",
-    recordCancelDictContext: "（AI 音声入力をキャンセル）",
-    recordSummarizeReplayContext: "（直近の会話を要約・翻訳）",
-    clearNcAria: "ノイズ除去 ON/OFF のショートカットを解除",
+    shortcutClickToChange: "クリックして変更",
+    clearNcAria: "ノイズ除去のショートカットを解除",
     clearMuteAria: "マイクミュートのショートカットを解除",
     clearDictationAria: "AI 音声入力のショートカットを解除",
-    clearCancelDictAria: "AI 音声入力キャンセルのショートカットを解除",
+    clearCancelDictAria: "音声入力キャンセルのショートカットを解除",
     clearSummarizeReplayAria: "聞き逃し要約のショートカットを解除",
-    shortcutSoundTitle: "ショートカット操作音",
+    shortcutSoundTitle: "切替時の確認音",
     shortcutSoundHint: (isMac) =>
-      `ホットキーや${isMac ? "メニューバー" : "通知領域"}からの切替時に控えめな確認音を鳴らします`,
-    diagnosticsGroup: "自動復旧・診断情報",
+      `ショートカットや${isMac ? "メニューバー" : "通知領域"}からの切替時に控えめな確認音を鳴らします`,
+    diagnosticsGroup: "診断情報",
     diagPipelineStatus: "パイプライン状態",
     diagStateRunning: "稼働中",
     diagStateWaiting: "再接続待ち",
     diagStateReconnecting: "再接続中",
     diagStateStopped: "停止中",
-    diagClockSync: "クロック同期補正",
+    diagClockSync: "クロック同期",
     diagReconnects: "自動復旧回数",
     diagReconnectValue: (count) => `${count} 回`,
     diagSampleRate: "サンプルレート",
     diagInputDrops: "入力ドロップ",
     diagOutputUnderruns: "出力アンダーラン",
-    diagCopiedBtn: "診断情報をコピーしました",
+    diagCpuLoad: "CPU 負荷",
+    diagLatency: "処理遅延",
+    diagCopiedBtn: "コピーしました",
     diagCopyBtn: "診断情報をコピー",
     updatesGroup: "アップデート",
-    updateChecking: "最新バージョンを確認しています...",
-    updateAvailable: (version, isPortable) =>
-      `v${version} が利用可能です${isPortable ? "（ポータブル版）" : ""}`,
+    updateChecking: "更新を確認しています…",
+    updateAvailable: (version, _isPortable) => `v${version} が利用可能です`,
     updateUpToDate: "最新バージョンです",
-    updateCheckPrompt: "最新版をオンラインで確認できます",
+    updateCheckPrompt: "未確認",
     updateCheckingSpinnerAria: "アップデートを確認中",
     updateCheckBtn: "更新を確認",
-    updateInstallingProgress: "インストールを適用しています...",
-    updateDownloadingProgress: "アップデートをダウンロード中...",
+    updateInstallingProgress: "インストールを適用しています…",
+    updateDownloadingProgress: "アップデートをダウンロード中…",
     updatePortableHint:
       "ポータブル版は自動上書きに対応していないため、GitHub Releases から最新版を取得してください。",
     openReleasesBtn: "Releases ページを開く",
-    updateApplyingBtn: "アップデートを適用中...",
+    updateApplyingBtn: "アップデートを適用中…",
     updateNowBtn: (version) => `v${version} へ今すぐアップデート`,
     whatsNewHeading: (version) =>
       version ? `v${version} の主な変更点` : "主な変更点",
@@ -617,25 +652,25 @@ const JA_MESSAGES: UiMessages = {
     badgeAvailable: "新着",
     badgeCurrent: "現在",
     ai: {
-      entryTitle: "AI アシスト連携",
+      sectionGroup: "AI アシスト",
+      entryTitle: "AI アシスト設定",
       statusOff: "オフ（完全ローカル動作）",
-      statusReady: (provider) => `有効（${provider}）`,
-      statusNeedsKey: (provider) => `API キー未設定（${provider}）`,
-      openBtn: "開く",
+      statusReady: (provider) => `有効 · ${provider}`,
+      statusNeedsKey: (provider) => `API キー未設定 · ${provider}`,
       subscreenTitle: "AI アシスト設定",
       enableTitle: "AI アシストを有効にする",
       enableHint:
-        "有効時のみ、AI 音声入力・聞き逃し要約・サウンド診断が使えます（待機中の外部通信はゼロです）",
-      providerGroup: "接続先プロバイダ・API キー",
+        "音声入力・聞き逃し要約・サウンド診断を使えます。使うときだけ外部と通信します",
+      providerGroup: "接続",
       providerLegend: "AI プロバイダ",
       providerGemini: "Gemini",
       providerOpenAi: "OpenAI",
       providerClaude: "Claude",
       providerCustom: "互換 URL",
       apiKeyLabel: "API キー",
-      apiKeyOptionalLabel: "API キー（ローカル環境では空欄可）",
-      keyConfiguredStatus: "API キー設定済み",
-      sttKeyConfiguredStatus: "音声認識用 API キー設定済み",
+      apiKeyOptionalLabel: "API キー（任意）",
+      keyConfiguredStatus: "設定済み",
+      sttKeyConfiguredStatus: "設定済み",
       keyReplacePlaceholder: "新しい API キーを貼り付け",
       keyEmptyPlaceholder: "API キーを貼り付け",
       showKeyAria: "入力中の API キーを表示",
@@ -648,7 +683,7 @@ const JA_MESSAGES: UiMessages = {
       modelLabel: "使用モデル",
       customModelInputLabel: "カスタムモデル名",
       customModelPlaceholder: "モデル ID を入力",
-      modelCustomOption: "カスタムモデル名を入力...",
+      modelCustomOption: "カスタムモデル名を入力…",
       modelPresets: {
         geminiHydrogen: "gemini-4-hydrogen (推奨)",
         geminiHydrogenHint:
@@ -681,9 +716,13 @@ const JA_MESSAGES: UiMessages = {
         claudeFable: "claude-fable-5-2 (最上位推論)",
         claudeFableHint: "深い思考に特化した最上位推論モデル",
         customQwen9b: "qwen3.5:9b (Ollama 定番)",
+        customQwen9bHint: "バランスが良く軽快に動作するローカル定番モデル",
         customGemma12b: "gemma4:12b (Ollama Gemma 4)",
+        customGemma12bHint: "自然な日本語・英語表現に強い Google Gemma 4 モデル",
         customQwen35b: "qwen3.6:35b-a3b (高速MoE)",
+        customQwen35bHint: "高速な MoE アーキテクチャの上位ローカルモデル",
         customLlama4: "llama4:scout (Llama 4)",
+        customLlama4Hint: "汎用性の高い Llama 4 軽量マルチモーダルモデル",
         sttGptTranscribe: "gpt-transcribe (OpenAI 推奨)",
         sttWhisperTurbo: "whisper-large-v3-turbo (Groq等)",
         sttWhisperV3: "whisper-large-v3 (高精度)",
@@ -699,26 +738,28 @@ const JA_MESSAGES: UiMessages = {
       sttUrlLabel: "音声認識ベース URL",
       sttUrlHint: "例: https://api.openai.com/v1 または http://localhost:8000/v1",
       sttModelLabel: "音声認識モデル",
-      sttKeyLabel: "音声認識用 API キー（別キー時のみ）",
+      sttKeyLabel: "音声認識用 API キー（任意）",
       saveConnectionBtn: "設定を保存",
       savedConnectionToast: "接続設定を保存しました",
       testBtn: "接続テスト",
-      testingBtn: "確認中...",
-      behaviorGroup: "動作オプション・辞書（音声入力・要約向け）",
+      testingBtn: "確認中…",
+      behaviorGroup: "動作",
       autoPasteTitle: "カーソル位置へ自動ペースト",
-      autoPasteHint: "OFF（推奨）の時はクリップボードへのコピーと完了音のみ行います",
-      muteVirtTitle: "音声入力中は仮想マイクをミュート",
-      muteVirtHint: "通話中に裏で音声入力しても、通話相手に独り言が聞こえないようにします",
-      floatingCardTitle: "要約をフローティング小窓でも表示",
-      floatingCardHint: "OFF の時は Shizuka ウィンドウ内のみに表示します",
-      replayLegend: "聞き逃し要約用の直近メモリ保持",
+      autoPasteHint: "OFF 時はクリップボードへのコピーと完了音のみ行います",
+      muteVirtTitle: "音声入力中は通話をミュート",
+      muteVirtHint: "通話相手に独り言が聞こえないようにします",
+      floatingCardTitle: "要約を小さなウィンドウで表示",
+      floatingCardHint: "他のアプリの手前に表示します（OFF の時は Shizuka 内のみ）",
+      replayLegend: "聞き逃し要約の音声保持",
       replayOff: "オフ",
-      replay1Min: "直近 1 分",
-      replay3Min: "直近 3 分",
-      dictLabel: "誤変換を防ぐ単語登録（マイ辞書）",
+      replay1Min: "1 分",
+      replay3Min: "3 分",
+      vocabSectionTitle: "マイ辞書・追加の指示",
+      vocabCountBadge: (count) => `${count} 語`,
+      dictLabel: "マイ辞書",
       dictHint:
         "間違えやすい人名・専門用語を登録しておくと、音声入力時にその表記を優先します",
-      dictWordLabel: "表記",
+      dictWordLabel: "単語",
       dictWordPlaceholder: "例: Shizuka",
       dictReadingLabel: "よみ（任意）",
       dictReadingPlaceholder: "例: しずか",
@@ -729,54 +770,57 @@ const JA_MESSAGES: UiMessages = {
       customPromptHint: "文体の好みなどがあれば指定できます",
       customPromptPlaceholder: "例: 句読点を自然に補い、専門用語は英語表記を優先してください",
       privacyNote:
-        "API キーはこの端末内の保護領域にのみ保存され、「診断情報をコピー」などの出力に含まれることはありません。",
+        "API キーはこの端末内の保護領域にのみ保存され、診断コピー等に含まれることはありません",
     },
   },
   aiAssist: {
-    dictationTitle: "AI 音声入力",
+    dictationTitle: "音声入力",
     soloMuteBadge: "通話マイク消音中",
-    assignShortcutBtn: "ショートカット割当",
+    assignShortcutBtn: "ショートカット設定",
+    setDictationShortcutAria: "ショートカット設定（音声入力）",
+    changeDictationShortcutAria: (s) =>
+      `音声入力のショートカットを変更（現在: ${s}）`,
+    setReplayShortcutAria: "ショートカット設定（聞き逃し要約）",
+    changeReplayShortcutAria: (s) =>
+      `聞き逃し要約のショートカットを変更（現在: ${s}）`,
     startBtn: "音声入力を開始",
-    finishBtn: "録音完了して変換",
+    finishBtn: "完了して変換",
     cancelBtn: "キャンセル",
-    recordingLabel: "録音中 — 話し終えたらもう一度押して完了",
-    processingLabel: "音声を文字起こしして文章を整えています...",
-    autoPasteHintOn:
-      "完了するとクリップボードへ保存し、他アプリのカーソル位置へ自動ペーストします",
-    autoPasteHintOff: "完了すると変換したテキストをクリップボードへ自動コピーします",
+    recordingControlsAria: "音声入力の録音コントロール",
+    recordingLabel: "話し終えたら「完了して変換」を押してください",
+    processingLabel: "テキストに変換しています…",
+    autoPasteHintOn: "カーソル位置へ直接入力します",
+    autoPasteHintOff: "クリップボードへコピーします",
     modeLegend: "出力スタイル",
     modeStandard: "標準",
     modePolite: "丁寧語",
     modeEnglish: "英語翻訳",
     modeCustom: "カスタム",
-    modeStandardDesc:
-      "「えー」「あのー」などの言い淀みを省き、読みやすい文章に整えます",
-    modePoliteDesc: "ビジネスチャットやメール向けの自然なです・ます調に整えます",
+    modeStandardDesc: "言い淀みを省き、読みやすい文章に整えます",
+    modePoliteDesc: "チャットやメール向けの自然な丁寧語に整えます",
     modeEnglishDesc: "話した内容を自然で伝わりやすい英語に翻訳します",
-    modeCustomDesc: "AI 設定の「追加の指示文」に沿って書き換えます",
-    openDictSettingsBtn: "辞書・オプション設定",
-    historyTitle: "最近の変換履歴",
+    modeCustomDesc: "AI アシスト設定の「追加の指示文」に沿って書き換えます",
+    openDictSettingsBtn: "辞書・オプション",
+    historyTitle: "最近の変換",
     clearHistoryBtn: "クリア",
     emptyHistoryHint:
       "変換したテキストはここに一時表示され、ワンクリックで再コピーできます（アプリ終了時に消去されます）",
     copyEntryAria: "テキストをクリップボードにコピー",
     copiedFeedback: "コピー済み",
     durationSecLabel: (sec) => `${sec}秒`,
-    replayTitle: "聞き逃し要約・翻訳",
+    replayTitle: "聞き逃し要約",
     replayBufferedBadge: (mmSs) => `直近 ${mmSs} 保持中`,
     replayOffBadge: "オフ",
-    replayOffHint:
-      "有効にすると自分と相手の直近音声をメモリ上だけに一時保持し、聞き逃した内容をいつでも要約・翻訳できます（待機中の外部通信ゼロ）",
+    replayOffHint: "音声を保持・送信しません",
     replayEnable1MinBtn: "直近1分を保持",
     replayEnable3MinBtn: "直近3分を保持",
     replayWindowLegend: "保持時間",
     replayOffShort: "オフ",
     replay1MinShort: "1分",
     replay3MinShort: "3分",
-    replaySummarizeBtn: "直近の会話を要約・翻訳",
-    replayProcessingLabel: "直近の会話を要約・翻訳しています...",
-    replayHintActive:
-      "直近のやり取りの要点・質問の整理や、英語などの翻訳をワンクリックで作成します",
+    replaySummarizeBtn: "直近の会話を要約",
+    replayProcessingLabel: "直近の会話を要約しています…",
+    replayHintActive: "要点と翻訳をまとめて表示します",
     replayTranslationLabel: "翻訳",
     replaySourceBothBadge: "自分 + 相手",
     replaySourceMicOnlyBadge: "マイクのみ",
@@ -784,7 +828,7 @@ const JA_MESSAGES: UiMessages = {
     clearReplayBtn: "クリア",
     floatingTitle: "聞き逃し要約",
     floatingOpenMainAria: "メイン画面で開く",
-    floatingDismissAria: "小窓を閉じる",
+    floatingDismissAria: "このウィンドウを閉じる",
     floatingEmptyHint: "要約結果がありません",
   },
   errors: {
@@ -811,7 +855,7 @@ const JA_MESSAGES: UiMessages = {
 };
 
 const EN_MESSAGES: UiMessages = {
-  docTitle: "Shizuka — AI Microphone Noise Cancellation",
+  docTitle: "Shizuka · Microphone Noise Cancellation",
   topbar: {
     switchToLight: "Switch to light mode",
     switchToDark: "Switch to dark mode",
@@ -823,7 +867,7 @@ const EN_MESSAGES: UiMessages = {
   },
   tabs: {
     ariaLabel: "Main workspace views",
-    audioTab: "Mic & Audio",
+    audioTab: "Audio",
     aiTab: "AI Assist",
   },
   banners: {
@@ -831,67 +875,79 @@ const EN_MESSAGES: UiMessages = {
     waitingNamedMic: (name) =>
       `Will resume automatically when "${name}" is reconnected.`,
     waitingAnyMic: "Will resume automatically when a microphone is connected.",
-    reconnectingStream: "Reconnecting audio stream...",
+    reconnectingStream: "Reconnecting audio stream…",
   },
   hero: {
-    title: "AI Noise Cancellation",
+    title: "Noise Cancellation",
     stateOn: "ON",
     stateBypass: "Bypass",
     micMutedLabel: "Mic Muted",
     micLiveLabel: "Mic Active",
+    micInputLabel: "Mic input",
+    setMuteShortcutAria: "Set shortcut: mic mute",
+    changeMuteShortcutAria: (s) => `Change mic mute shortcut (current: ${s})`,
     unmuteBtn: "Unmute",
     muteBtn: "Mute",
+    meterLabel: "Voice level",
+    meterAriaLabel: "Unprocessed input and denoised voice level",
     meterInputRaw: "Unprocessed",
     meterMutedSilence: "Muted (Sending Silence)",
     meterDenoised: "Noise Cancelled",
     meterBypassRaw: "Bypass (Unprocessed)",
     meterMutedAria: "Muted",
+    mutedAlert: "Mic muted",
+    clipAlert: "Clipping",
+    bypassNotice: "Bypass (unprocessed)",
+    reductionText: (db) => (db >= 2 ? `Reduced −${db} dB` : "Reduced 0 dB"),
     clipTooltip:
       "Input or output reached the limiter ceiling. Lower Mic Input Gain.",
   },
   routing: {
-    sectionTitle: "Audio Devices",
+    sectionTitle: "Audio I/O",
+    testOnlyNotice: "Test only (call output off)",
     statusVirtualActive: "Virtual Mic Active",
     statusStandaloneTest: "Mic Test Only",
-    inputMicLabel: "Input Microphone",
-    defaultMicOption: "System Default Microphone (Auto)",
+    inputMicLabel: "Input",
+    defaultMicOption: "Default Mic (Auto)",
     disconnectedSuffix: "(Disconnected)",
-    virtualOutLabel: "Virtual Mic Output (for Calls)",
-    noVirtualOutOption: "Disabled (Mic Test Only)",
+    defaultSuffix: " (Default)",
+    recommendedSuffix: " (Recommended)",
+    virtualOutLabel: "Output",
+    noVirtualOutOption: "None (Mic test only)",
     recommendedVirtualPrefix: "★ Recommended [Virtual] ",
     driverMissingTitle: "Virtual Microphone Not Installed (for Call Apps):",
     driverSpinnerAria: "Installing virtual audio driver",
-    driverInstallingBtn: "Setting up virtual driver...",
+    driverInstallingBtn: "Setting up virtual driver…",
     driverInstallMacBtn: "Install Shizuka Virtual Mic (MIT)",
     driverInstallWinBtn: "Install Virtual Mic Driver",
   },
   tuning: {
-    sectionTitle: "Noise & Voice Tuning",
-    aiModelLegend: "AI Model",
-    modelStandard: "High Accuracy",
-    modelLowLatency: "Low Latency",
-    presetLegend: "Suppression Preset",
+    sectionTitle: "Sound Tuning",
+    aiModelLegend: "Mode",
+    modelStandard: "High quality",
+    modelLowLatency: "Low latency",
+    presetLegend: "Strength",
     presetNatural: "Natural",
     presetBalanced: "Balanced",
-    presetMax: "Maximum",
+    presetMax: "Strong",
     attenLabel: "Max Noise Attenuation",
     attenUnlimited: "Unlimited (100 dB)",
     inputGainLabel: "Mic Input Gain",
     hpfTitle: "Low-Cut Filter",
     hpfHint: "Reduces desk rumble, mic arm vibrations, and breath plosives",
-    agcTitle: "Auto Gain Control",
+    agcTitle: "Auto gain",
     agcHint: "Levels your speaking volume without boosting background noise",
     aecTitle: "Echo Cancellation",
     aecHint: "Prevents your mic from picking up voices and audio from speakers",
     aecPausedInTest: "Paused in Test",
-    aecActiveWithErle: (erleDb) => `Active -${erleDb}dB`,
+    aecActiveWithErle: (erleDb) => `Active −${erleDb} dB`,
     aecActive: "Active",
     aecStandby: "Standby",
     aecSpeakerLabel: "Reference Speaker",
-    aecDefaultSpeakerOption: "System Default Speaker (Auto)",
+    aecDefaultSpeakerOption: "Default Speaker (Auto)",
     aecMacPermissionHint:
       "Requires macOS System Audio Recording permission on first use (macOS 14.2+)",
-    vadTitle: "Auto-Mute Voice Gate",
+    vadTitle: "Auto-mute on silence",
     vadStandby: "Standby",
     vadSpeaking: "Speaking",
     vadMuted: "Gated",
@@ -926,8 +982,8 @@ const EN_MESSAGES: UiMessages = {
     meterLabel: "Mic test level",
     stoppedAria: "Stopped",
     modeLegend: "Mic test audio mode",
-    modeDenoised: "Noise Cancelled",
-    modeRaw: "Raw Audio",
+    modeDenoised: "Denoised",
+    modeRaw: "Raw",
     volumeLabel: "Mic test playback volume",
     speakerLabel: "Playback Speaker / Headphones",
     defaultSpeakerOption: "Default Speaker / Headphones",
@@ -936,32 +992,32 @@ const EN_MESSAGES: UiMessages = {
       hint: "Speak naturally for 5 seconds and let AI listen and suggest optimal tuning for your mic and room",
       startBtn: "Speak 5s & Diagnose",
       cancelBtn: "Cancel",
-      recordingPrompt: "Speak naturally (recording 5s sample)...",
-      recordingHint: "Audio is held in memory only for this diagnosis request",
-      analyzingPrompt: "AI is analyzing your audio and DSP balance...",
+      recordingPrompt: "Speak naturally (recording 5s sample)…",
+      recordingHint: "Audio stays in memory only for this diagnosis",
+      analyzingPrompt: "Analyzing audio and tuning balance…",
       nativeAudioBadge: "Direct Audio Listening",
       telemetryBadge: "Acoustic Telemetry Analysis",
       optimalStatus: "Current Settings Are Optimal (No Changes Needed)",
       recommendedLabel: "Recommended Adjustments",
       applyBtn: "Apply Recommended Settings",
-      appliedBtn: "Applied to Current Mic Profile",
-      gainDiffTag: (cur, next) => `Input Gain ${cur} → ${next} dB`,
-      attenDiffTag: (cur, next) => `Max Atten ${cur} → ${next} dB`,
+      appliedBtn: "Applied",
+      gainDiffTag: (cur, next) => `Mic input gain ${cur} → ${next} dB`,
+      attenDiffTag: (cur, next) => `Max attenuation ${cur} → ${next} dB`,
       hpfDiffTag: (cur, next) =>
-        `Low-Cut ${cur ? "ON" : "OFF"} → ${next ? "ON" : "OFF"}`,
+        `Low-cut filter ${cur ? "ON" : "OFF"} → ${next ? "ON" : "OFF"}`,
       agcDiffTag: (cur, next) =>
-        `Auto Gain ${cur ? "ON" : "OFF"} → ${next ? "ON" : "OFF"}`,
+        `Auto gain ${cur ? "ON" : "OFF"} → ${next ? "ON" : "OFF"}`,
       vadDiffTag: (curOn, curDb, nextOn, nextDb) =>
         curOn !== nextOn
-          ? `Voice Gate ${curOn ? "ON" : "OFF"} → ${
+          ? `Auto-mute on silence ${curOn ? "ON" : "OFF"} → ${
               nextOn ? `ON (${nextDb} dB)` : "OFF"
             }`
-          : `Gate Threshold ${curDb} → ${nextDb} dB`,
+          : `Gate threshold ${curDb} → ${nextDb} dB`,
     },
   },
   footer: {
-    closeRunsInBackground: "[×] Minimizes to background",
-    quitBtn: "Quit Shizuka",
+    closeRunsInBackground: "Runs in background when closed",
+    quitBtn: "Quit",
   },
   settings: {
     title: "Settings",
@@ -969,59 +1025,59 @@ const EN_MESSAGES: UiMessages = {
     generalGroup: "General",
     languageLegend: "Language",
     languageAuto: "Auto",
-    autostartTitle: "Launch in background at login",
-    shortcutsGroup: "Global Shortcuts & Sound",
+    autostartTitle: "Launch at login",
+    autostartHint: (isMac) =>
+      `Starts quietly in the ${isMac ? "menu bar" : "system tray"}`,
+    shortcutsGroup: "Shortcuts",
+    shortcutsAiSubgroup: "AI Assist",
     unassigned: "Unassigned",
-    shortcutToggleNc: "Toggle Noise Cancellation",
-    shortcutToggleMute: "Toggle Mic Mute",
-    shortcutToggleDictation: "AI Dictation (Start / Finish)",
-    shortcutCancelDictation: "Cancel AI Dictation",
-    shortcutSummarizeReplay: "Summarize Recent Audio",
+    shortcutToggleNc: "Noise Cancellation",
+    shortcutToggleMute: "Mic Mute",
+    shortcutToggleDictation: "Voice typing",
+    shortcutCancelDictation: "Cancel voice typing",
+    shortcutSummarizeReplay: "Quick summary",
     recordingPrompt: "Press keys (Esc)",
     recordBtn: "Record",
-    recordNcContext: " (Toggle Noise Cancellation)",
-    recordMuteContext: " (Toggle Mic Mute)",
-    recordDictationContext: " (Start or Finish AI Dictation)",
-    recordCancelDictContext: " (Cancel AI Dictation)",
-    recordSummarizeReplayContext: " (Summarize Recent Audio)",
+    shortcutClickToChange: "Click to change",
     clearNcAria: "Clear Noise Cancellation shortcut",
     clearMuteAria: "Clear Mic Mute shortcut",
     clearDictationAria: "Clear AI Dictation shortcut",
-    clearCancelDictAria: "Clear Cancel AI Dictation shortcut",
-    clearSummarizeReplayAria: "Clear Summarize Recent Audio shortcut",
-    shortcutSoundTitle: "Shortcut Sound Cue",
+    clearCancelDictAria: "Clear Cancel Dictation shortcut",
+    clearSummarizeReplayAria: "Clear Replay Summary shortcut",
+    shortcutSoundTitle: "Shortcut chime",
     shortcutSoundHint: (isMac) =>
-      `Plays a subtle chime when toggling via hotkeys or the ${
+      `Play a subtle sound when toggling via hotkeys or the ${
         isMac ? "menu bar" : "system tray"
       }`,
-    diagnosticsGroup: "Auto-Recovery & Diagnostics",
+    diagnosticsGroup: "Diagnostics",
     diagPipelineStatus: "Pipeline Status",
     diagStateRunning: "Running",
     diagStateWaiting: "Waiting for Device",
     diagStateReconnecting: "Reconnecting",
     diagStateStopped: "Stopped",
-    diagClockSync: "Clock Drift Sync",
+    diagClockSync: "Clock Sync",
     diagReconnects: "Auto-Reconnects",
     diagReconnectValue: (count) => `${count}`,
     diagSampleRate: "Sample Rate",
     diagInputDrops: "Input Drops",
     diagOutputUnderruns: "Output Underruns",
-    diagCopiedBtn: "Diagnostics Copied",
+    diagCpuLoad: "CPU Load",
+    diagLatency: "Latency",
+    diagCopiedBtn: "Copied",
     diagCopyBtn: "Copy Diagnostics",
     updatesGroup: "Updates",
-    updateChecking: "Checking for updates...",
-    updateAvailable: (version, isPortable) =>
-      `v${version} is available${isPortable ? " (Portable)" : ""}`,
+    updateChecking: "Checking for updates…",
+    updateAvailable: (version, _isPortable) => `v${version} is available`,
     updateUpToDate: "You're up to date",
-    updateCheckPrompt: "Check online for the latest release",
+    updateCheckPrompt: "Not checked yet",
     updateCheckingSpinnerAria: "Checking for updates",
     updateCheckBtn: "Check",
-    updateInstallingProgress: "Installing update...",
-    updateDownloadingProgress: "Downloading update...",
+    updateInstallingProgress: "Installing update…",
+    updateDownloadingProgress: "Downloading update…",
     updatePortableHint:
       "Portable builds cannot auto-update in place. Download the latest release from GitHub Releases.",
     openReleasesBtn: "Open Releases Page",
-    updateApplyingBtn: "Applying update...",
+    updateApplyingBtn: "Applying update…",
     updateNowBtn: (version) => `Update to v${version} Now`,
     whatsNewHeading: (version) =>
       version ? `What's New in v${version}` : "What's New",
@@ -1033,25 +1089,25 @@ const EN_MESSAGES: UiMessages = {
     badgeAvailable: "New",
     badgeCurrent: "Current",
     ai: {
-      entryTitle: "AI Assist Integration",
-      statusOff: "Off (100% Local Mode)",
-      statusReady: (provider) => `Enabled (${provider})`,
-      statusNeedsKey: (provider) => `API Key Needed (${provider})`,
-      openBtn: "Configure",
+      sectionGroup: "AI Assist",
+      entryTitle: "AI Assist Settings",
+      statusOff: "Off (100% local)",
+      statusReady: (provider) => `Enabled · ${provider}`,
+      statusNeedsKey: (provider) => `API Key Needed · ${provider}`,
       subscreenTitle: "AI Assist Settings",
       enableTitle: "Enable AI Assist",
       enableHint:
-        "Unlocks AI Voice Dictation, Replay Summary, and Sound Check (zero network traffic while idle)",
-      providerGroup: "Provider & Credentials",
-      providerLegend: "AI Provider",
+        "Unlocks dictation, replay summaries, and sound diagnosis. Zero network traffic while idle",
+      providerGroup: "Connection",
+      providerLegend: "Provider",
       providerGemini: "Gemini",
       providerOpenAi: "OpenAI",
       providerClaude: "Claude",
-      providerCustom: "Custom URL",
+      providerCustom: "Custom",
       apiKeyLabel: "API Key",
-      apiKeyOptionalLabel: "API Key (optional for local servers)",
-      keyConfiguredStatus: "API Key Configured",
-      sttKeyConfiguredStatus: "STT API Key Configured",
+      apiKeyOptionalLabel: "API Key (optional)",
+      keyConfiguredStatus: "Configured",
+      sttKeyConfiguredStatus: "Configured",
       keyReplacePlaceholder: "Paste new API key",
       keyEmptyPlaceholder: "Paste API key",
       showKeyAria: "Show typed API key",
@@ -1064,7 +1120,7 @@ const EN_MESSAGES: UiMessages = {
       modelLabel: "Model",
       customModelInputLabel: "Custom Model ID",
       customModelPlaceholder: "Enter model ID",
-      modelCustomOption: "Custom model ID...",
+      modelCustomOption: "Custom model ID…",
       modelPresets: {
         geminiHydrogen: "gemini-4-hydrogen (Recommended)",
         geminiHydrogenHint:
@@ -1097,9 +1153,13 @@ const EN_MESSAGES: UiMessages = {
         claudeFable: "claude-fable-5-2 (Max Reasoning)",
         claudeFableHint: "Top-tier Mythos-class reasoning model",
         customQwen9b: "qwen3.5:9b (Ollama Popular)",
+        customQwen9bHint: "Well-balanced, popular local model for Ollama",
         customGemma12b: "gemma4:12b (Ollama Gemma 4)",
+        customGemma12bHint: "Strong multilingual phrasing with Google Gemma 4",
         customQwen35b: "qwen3.6:35b-a3b (Fast MoE)",
+        customQwen35bHint: "Fast Mixture-of-Experts model for higher accuracy",
         customLlama4: "llama4:scout (Llama 4)",
+        customLlama4Hint: "Versatile lightweight Llama 4 multimodal model",
         sttGptTranscribe: "gpt-transcribe (OpenAI Rec)",
         sttWhisperTurbo: "whisper-large-v3-turbo (Groq)",
         sttWhisperV3: "whisper-large-v3",
@@ -1115,26 +1175,28 @@ const EN_MESSAGES: UiMessages = {
       sttUrlLabel: "STT Base URL",
       sttUrlHint: "Example: https://api.openai.com/v1 or http://localhost:8000/v1",
       sttModelLabel: "STT Model",
-      sttKeyLabel: "STT API Key (if separate)",
+      sttKeyLabel: "STT API Key (optional)",
       saveConnectionBtn: "Save Settings",
       savedConnectionToast: "Connection settings saved",
       testBtn: "Test Connection",
-      testingBtn: "Testing...",
-      behaviorGroup: "Behavior & Vocabulary (for Dictation & Summaries)",
+      testingBtn: "Testing…",
+      behaviorGroup: "Behavior",
       autoPasteTitle: "Auto-paste at cursor",
-      autoPasteHint: "When off (recommended), copies to clipboard and plays a chime",
-      muteVirtTitle: "Mute virtual mic while dictating",
-      muteVirtHint: "Prevents call participants from hearing you while dictating notes",
-      floatingCardTitle: "Floating summary card",
-      floatingCardHint: "When off, summaries appear only inside the Shizuka window",
-      replayLegend: "In-Memory Replay Buffer",
+      autoPasteHint: "When off, copies formatted text to clipboard only",
+      muteVirtTitle: "Mute call mic while dictating",
+      muteVirtHint: "Prevents call participants from hearing you while dictating",
+      floatingCardTitle: "Show summary in a mini window",
+      floatingCardHint: "Floats above other apps. When off, shows in Shizuka only",
+      replayLegend: "Recent audio to keep",
       replayOff: "Off",
-      replay1Min: "Last 1 min",
-      replay3Min: "Last 3 min",
+      replay1Min: "1 min",
+      replay3Min: "3 min",
+      vocabSectionTitle: "Vocabulary & Instructions",
+      vocabCountBadge: (count) => (count === 1 ? "1 term" : `${count} terms`),
       dictLabel: "Custom Vocabulary",
       dictHint:
         "Register names or technical terms so dictation prefers your exact spelling",
-      dictWordLabel: "Term / Spelling",
+      dictWordLabel: "Term",
       dictWordPlaceholder: "e.g. Shizuka",
       dictReadingLabel: "Sounds like (opt.)",
       dictReadingPlaceholder: "e.g. shizuka",
@@ -1145,56 +1207,57 @@ const EN_MESSAGES: UiMessages = {
       customPromptHint: "Optional formatting or tone instructions",
       customPromptPlaceholder: "e.g. Keep technical terms in English and use concise phrasing",
       privacyNote:
-        "API keys are stored securely on this device and are never included when copying diagnostics.",
+        "API keys are stored securely on this device and never included in diagnostics",
     },
   },
   aiAssist: {
-    dictationTitle: "AI Voice Dictation",
-    soloMuteBadge: "Call Mic Muted",
-    assignShortcutBtn: "Assign Shortcut",
-    startBtn: "Start Dictation",
-    finishBtn: "Finish & Transcribe",
+    dictationTitle: "Voice Typing",
+    soloMuteBadge: "Call mic muted",
+    assignShortcutBtn: "Set shortcut",
+    setDictationShortcutAria: "Set shortcut: voice typing",
+    changeDictationShortcutAria: (s) =>
+      `Change voice typing shortcut (current: ${s})`,
+    setReplayShortcutAria: "Set shortcut: quick summary",
+    changeReplayShortcutAria: (s) =>
+      `Change quick summary shortcut (current: ${s})`,
+    startBtn: "Start voice typing",
+    finishBtn: "Finish",
     cancelBtn: "Cancel",
-    recordingLabel: "Recording — press again when finished speaking",
-    processingLabel: "Transcribing & formatting denoised audio...",
-    autoPasteHintOn:
-      "Saves to clipboard and auto-pastes into the focused app when finished",
-    autoPasteHintOff: "Automatically copies formatted text to your clipboard",
+    recordingControlsAria: "Voice dictation recording controls",
+    recordingLabel: "Click Finish when done speaking",
+    processingLabel: "Transcribing audio…",
+    autoPasteHintOn: "Types directly at your cursor",
+    autoPasteHintOff: "Copies to clipboard when done",
     modeLegend: "Formatting Style",
     modeStandard: "Standard",
     modePolite: "Polite",
     modeEnglish: "English",
     modeCustom: "Custom",
-    modeStandardDesc:
-      "Removes spoken fillers and adds clean, natural punctuation",
-    modePoliteDesc:
-      "Refines into courteous business phrasing for chat and email",
-    modeEnglishDesc:
-      "Translates and refines spoken speech into natural, idiomatic English",
-    modeCustomDesc: "Formats according to your Custom Instructions in AI Settings",
-    openDictSettingsBtn: "Vocabulary & Options",
-    historyTitle: "Recent Dictations",
+    modeStandardDesc: "Removes fillers and adds natural punctuation",
+    modePoliteDesc: "Polishes into courteous business phrasing",
+    modeEnglishDesc: "Translates speech into natural, clear English",
+    modeCustomDesc: "Follows your Custom Instructions in AI Assist Settings",
+    openDictSettingsBtn: "Options",
+    historyTitle: "Recent History",
     clearHistoryBtn: "Clear",
     emptyHistoryHint:
       "Recent transcriptions stay in memory for one-click copying and are cleared when Shizuka exits",
     copyEntryAria: "Copy text to clipboard",
     copiedFeedback: "Copied",
     durationSecLabel: (sec) => `${sec}s`,
-    replayTitle: "Instant Replay Summary",
+    replayTitle: "Quick Summary",
     replayBufferedBadge: (mmSs) => `${mmSs} buffered`,
     replayOffBadge: "Off",
-    replayOffHint:
-      "Keeps recent mic and speaker audio in memory only (zero network traffic while idle) so you can summarize or translate what was just said anytime",
+    replayOffHint: "Off: nothing recorded or sent",
     replayEnable1MinBtn: "Buffer Last 1 Min",
     replayEnable3MinBtn: "Buffer Last 3 Min",
     replayWindowLegend: "Window",
     replayOffShort: "Off",
     replay1MinShort: "1 min",
     replay3MinShort: "3 min",
-    replaySummarizeBtn: "Summarize Recent Audio",
-    replayProcessingLabel: "Summarizing & translating recent audio...",
-    replayHintActive:
-      "Summarizes recent key points and questions, and translates foreign speech on demand",
+    replaySummarizeBtn: "Summarize recent audio",
+    replayProcessingLabel: "Summarizing recent audio…",
+    replayHintActive: "Shows key points and translation",
     replayTranslationLabel: "Translation",
     replaySourceBothBadge: "You + Speaker",
     replaySourceMicOnlyBadge: "Mic Only",
@@ -1202,7 +1265,7 @@ const EN_MESSAGES: UiMessages = {
     clearReplayBtn: "Clear",
     floatingTitle: "Replay Summary",
     floatingOpenMainAria: "Open in main window",
-    floatingDismissAria: "Dismiss summary card",
+    floatingDismissAria: "Close mini window",
     floatingEmptyHint: "No summary available",
   },
   errors: {

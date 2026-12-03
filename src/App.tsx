@@ -13,15 +13,13 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   ArrowLeft,
-  ArrowRight,
-  AudioLines,
   Check,
   CheckCircle2,
+  ChevronRight,
   ClipboardCopy,
   Download,
   ExternalLink,
   FileText,
-  Headphones,
   Keyboard,
   Mic,
   MicOff,
@@ -30,14 +28,12 @@ import {
   RefreshCw,
   RotateCcw,
   Settings,
-  Sliders,
   Sparkles,
   Square,
   Sun,
   TriangleAlert,
   Volume2,
   VolumeX,
-  Waves,
   X,
 } from "lucide-react";
 import {
@@ -50,7 +46,6 @@ import { AiSoundDiagnosisBox } from "./components/AiSoundDiagnosisBox";
 import {
   AecLiveBadge,
   AgcLiveBadge,
-  HeroInlineStats,
   HeroLiveMeters,
   MicTestLiveMeter,
   SettingsDiagGrid,
@@ -72,11 +67,13 @@ import {
   seedTelemetry,
   setNativeWindowVisible,
   useDiscreteTelemetry,
+  useLiveTelemetry,
 } from "./telemetryStore";
 import type {
   AiKeyStatus,
   AppConfig,
   AudioTelemetry,
+  ConnectionState,
   DeviceListResponse,
   InstallDriverResult,
   LanguagePreference,
@@ -93,7 +90,8 @@ const supportsNativeSwitch =
 
 const supportsFocusGroup =
   typeof HTMLElement !== "undefined" &&
-  "focusGroup" in HTMLElement.prototype;
+  ("focusgroup" in HTMLElement.prototype ||
+    "focusGroup" in HTMLElement.prototype);
 
 const COLOR_SCHEME_STORAGE_KEY = "color-scheme";
 
@@ -258,7 +256,8 @@ const KEY_DISPLAY_MAP: Record<string, string> = {
 function formatShortcutLabel(
   accelerator: string | null | undefined,
   isMac: boolean,
-  unassignedLabel: string
+  unassignedLabel: string,
+  compact = false
 ): string {
   if (!accelerator) return unassignedLabel;
   const parts = accelerator.split("+").map((p) => p.trim());
@@ -280,7 +279,7 @@ function formatShortcutLabel(
       }
       return KEY_DISPLAY_MAP[part] ?? part;
     })
-    .join(" + ");
+    .join(compact ? "+" : " + ");
 }
 
 function getSystemColorScheme(): "dark" | "light" {
@@ -361,7 +360,8 @@ function ShizukaMark({
           x2="84.5"
           y2="50"
           strokeWidth="8.6"
-          strokeLinecap="round"
+          strokeLinecap={muted ? "butt" : "round"}
+          strokeDasharray={muted ? "6 6" : undefined}
         />
       </g>
     </svg>
@@ -450,6 +450,40 @@ function ReleaseBulletList({
   );
 }
 
+function SettingsDiagSummaryMeta({
+  connState,
+  t,
+}: {
+  connState: ConnectionState;
+  t: UiMessages;
+}) {
+  const telemetry = useLiveTelemetry();
+  const connStateLabel =
+    connState === "running"
+      ? t.settings.diagStateRunning
+      : connState === "waiting_device"
+      ? t.settings.diagStateWaiting
+      : connState === "reconnecting"
+      ? t.settings.diagStateReconnecting
+      : t.settings.diagStateStopped;
+  const rateLabel = telemetry?.status.input_sample_rate
+    ? `${Math.round(telemetry.status.input_sample_rate / 1000)} kHz`
+    : null;
+  return (
+    <span className="settings-disclosure-meta">
+      <span
+        className={`settings-status-dot ${
+          connState === "running" ? "is-ready" : ""
+        }`}
+        aria-hidden="true"
+      />
+      <span>
+        {rateLabel ? `${connStateLabel} · ${rateLabel}` : connStateLabel}
+      </span>
+    </span>
+  );
+}
+
 export function App() {
   const uid = useId();
   const ncSwitchId = `${uid}-nc-switch`;
@@ -486,12 +520,17 @@ export function App() {
   const monRawId = `${uid}-mon-raw`;
   const monVolSliderId = `${uid}-mon-vol-slider`;
   const settingsTitleId = `${uid}-settings-title`;
+  const generalHeadingId = `${uid}-general-heading`;
+  const aiSectionHeadingId = `${uid}-ai-section-heading`;
   const langAutoId = `${uid}-lang-auto`;
   const langJaId = `${uid}-lang-ja`;
   const langEnId = `${uid}-lang-en`;
   const autostartSwitchId = `${uid}-autostart-switch`;
+  const autostartHintId = `${uid}-autostart-hint`;
+  const shortcutsHeadingId = `${uid}-shortcuts-heading`;
   const cueSoundSwitchId = `${uid}-cue-sound-switch`;
   const cueSoundHintId = `${uid}-cue-sound-hint`;
+  const updatesHeadingId = `${uid}-updates-heading`;
   const updateProgressId = `${uid}-update-progress`;
   const audioTabId = `${uid}-tab-audio`;
   const aiTabId = `${uid}-tab-ai`;
@@ -520,6 +559,11 @@ export function App() {
   const configRef = useRef<AppConfig | null>(null);
   const diagCopiedTimerRef = useRef<number | null>(null);
   const updateInstallPollRef = useRef<number | null>(null);
+  const shortcutKeycapRefs = useRef<
+    Partial<Record<ShortcutAction, HTMLButtonElement | null>>
+  >({});
+  const shortcutHighlightTimerRef = useRef<number | null>(null);
+  const settingsOpenerRef = useRef<HTMLElement | null>(null);
 
   const telemetry = useDiscreteTelemetry();
 
@@ -537,7 +581,10 @@ export function App() {
   const [autostartEnabled, setAutostartEnabled] = useState(false);
   const [autostartBusy, setAutostartBusy] = useState(false);
   const [autostartError, setAutostartError] = useState<string | null>(null);
+  const [languageError, setLanguageError] = useState<string | null>(null);
   const [recordingAction, setRecordingAction] =
+    useState<ShortcutAction | null>(null);
+  const [highlightedShortcutAction, setHighlightedShortcutAction] =
     useState<ShortcutAction | null>(null);
   const [shortcutError, setShortcutError] = useState<string | null>(null);
   const [diagCopied, setDiagCopied] = useState(false);
@@ -555,6 +602,7 @@ export function App() {
   const [settingsView, setSettingsView] = useState<
     "main" | "release_notes" | "ai_settings"
   >("main");
+  const [focusAiVocab, setFocusAiVocab] = useState(false);
   const [activeMainTab, setActiveMainTab] = useState<"audio" | "ai">("audio");
   const [aiKeyStatus, setAiKeyStatus] = useState<AiKeyStatus>({
     gemini: false,
@@ -606,6 +654,20 @@ export function App() {
     }
   }, []);
 
+  const clearShortcutHighlight = useCallback(() => {
+    if (shortcutHighlightTimerRef.current !== null) {
+      window.clearTimeout(shortcutHighlightTimerRef.current);
+      shortcutHighlightTimerRef.current = null;
+    }
+    setHighlightedShortcutAction(null);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      clearShortcutHighlight();
+    };
+  }, [clearShortcutHighlight]);
+
   const stopShortcutRecording = useCallback(async () => {
     if (recordingActionRef.current === null) return;
     recordingActionRef.current = null;
@@ -616,6 +678,7 @@ export function App() {
 
   const startShortcutRecording = useCallback(
     async (action: ShortcutAction) => {
+      clearShortcutHighlight();
       setShortcutError(null);
       if (recordingActionRef.current === action) {
         await stopShortcutRecording();
@@ -630,10 +693,11 @@ export function App() {
         setShortcutError(formatIpcError(err));
       }
     },
-    [stopShortcutRecording]
+    [clearShortcutHighlight, stopShortcutRecording]
   );
 
   const closeSettingsDialog = useCallback(async () => {
+    clearShortcutHighlight();
     await stopShortcutRecording();
     const dialog = settingsDialogRef.current;
     if (!dialog || !dialog.open) return;
@@ -653,7 +717,7 @@ export function App() {
       dialog.removeAttribute("data-closing");
     }
     dialog.close();
-  }, [stopShortcutRecording]);
+  }, [clearShortcutHighlight, stopShortcutRecording]);
 
   const openReleaseNotesView = useCallback(() => {
     settingsViewRef.current = "release_notes";
@@ -663,20 +727,24 @@ export function App() {
     });
   }, []);
 
-  const openAiSettingsView = useCallback(() => {
+  const openAiSettingsView = useCallback((focusVocab = false) => {
     void invoke<AiKeyStatus>("get_ai_key_status")
       .then(setAiKeyStatus)
       .catch(() => {});
     settingsViewRef.current = "ai_settings";
+    setFocusAiVocab(focusVocab);
     setSettingsView("ai_settings");
-    window.requestAnimationFrame(() => {
-      releaseNotesBackRef.current?.focus({ preventScroll: true });
-    });
+    if (!focusVocab) {
+      window.requestAnimationFrame(() => {
+        releaseNotesBackRef.current?.focus({ preventScroll: true });
+      });
+    }
   }, []);
 
   const returnToSettingsMain = useCallback(() => {
     const prevView = settingsViewRef.current;
     settingsViewRef.current = "main";
+    setFocusAiVocab(false);
     setSettingsView("main");
     window.requestAnimationFrame(() => {
       if (prevView === "ai_settings") {
@@ -687,39 +755,94 @@ export function App() {
     });
   }, []);
 
+  const openSettingsDialogInternal = useCallback(
+    (options?: { skipInitialFocus?: boolean }) => {
+      const dialog = settingsDialogRef.current;
+      if (!dialog) return;
+      if (dialog.open) {
+        dialog.removeAttribute("data-closing");
+        settingsViewRef.current = "main";
+        setFocusAiVocab(false);
+        setSettingsView("main");
+        return;
+      }
+      settingsOpenerRef.current =
+        document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null;
+      dialog.removeAttribute("data-closing");
+      settingsViewRef.current = "main";
+      setFocusAiVocab(false);
+      setSettingsView("main");
+      setLanguageError(null);
+      setAutostartError(null);
+      setShortcutError(null);
+      setDiagError(null);
+      setDiagCopied(false);
+      void invoke<boolean>("get_autostart_enabled")
+        .then(setAutostartEnabled)
+        .catch(() => {});
+      void invoke<AiKeyStatus>("get_ai_key_status")
+        .then(setAiKeyStatus)
+        .catch(() => {});
+      void invoke<string | null>("get_shortcut_warning")
+        .then((warn) => {
+          if (warn) setShortcutError(warn);
+        })
+        .catch(() => {});
+      dialog.showModal();
+      // React 18 consumes `autoFocus` on initial mount while `<dialog>` is closed, so move
+      // initial focus explicitly onto the primary control inside the modal after showModal().
+      if (!options?.skipInitialFocus) {
+        (activeLangInputRef.current ?? autostartInputRef.current)?.focus({
+          preventScroll: true,
+        });
+      }
+    },
+    []
+  );
+
   const openSettingsDialog = useCallback(() => {
-    const dialog = settingsDialogRef.current;
-    if (!dialog || dialog.open) return;
-    dialog.removeAttribute("data-closing");
-    settingsViewRef.current = "main";
-    setSettingsView("main");
-    setAutostartError(null);
-    setShortcutError(null);
-    setDiagError(null);
-    setDiagCopied(false);
-    void invoke<boolean>("get_autostart_enabled")
-      .then(setAutostartEnabled)
-      .catch(() => {});
-    void invoke<AiKeyStatus>("get_ai_key_status")
-      .then(setAiKeyStatus)
-      .catch(() => {});
-    void invoke<string | null>("get_shortcut_warning")
-      .then((warn) => {
-        if (warn) setShortcutError(warn);
-      })
-      .catch(() => {});
-    dialog.showModal();
-    // React 18 consumes `autoFocus` on initial mount while `<dialog>` is closed, so move
-    // initial focus explicitly onto the primary control inside the modal after showModal().
-    (activeLangInputRef.current ?? autostartInputRef.current)?.focus({
-      preventScroll: true,
-    });
-  }, []);
+    openSettingsDialogInternal();
+  }, [openSettingsDialogInternal]);
+
+  const openShortcutSettingsFor = useCallback(
+    (action: ShortcutAction) => {
+      const wasClosed = !(settingsDialogRef.current?.open ?? false);
+      openSettingsDialogInternal({ skipInitialFocus: true });
+      clearShortcutHighlight();
+      window.requestAnimationFrame(() => {
+        const btn = shortcutKeycapRefs.current[action];
+        if (!btn) {
+          (activeLangInputRef.current ?? autostartInputRef.current)?.focus({
+            preventScroll: true,
+          });
+          return;
+        }
+        const prefersReduced = window.matchMedia(
+          "(prefers-reduced-motion: reduce)"
+        ).matches;
+        btn.scrollIntoView({
+          block: "center",
+          behavior: wasClosed || prefersReduced ? "instant" : "smooth",
+        });
+        btn.focus({ preventScroll: true });
+        setHighlightedShortcutAction(action);
+        shortcutHighlightTimerRef.current = window.setTimeout(() => {
+          setHighlightedShortcutAction((prev) =>
+            prev === action ? null : prev
+          );
+          shortcutHighlightTimerRef.current = null;
+        }, 1200);
+      });
+    },
+    [clearShortcutHighlight, openSettingsDialogInternal]
+  );
 
   const openAiSettingsModal = useCallback(() => {
-    openSettingsDialog();
-    openAiSettingsView();
-  }, [openSettingsDialog, openAiSettingsView]);
+    openSettingsDialogInternal({ skipInitialFocus: true });
+    openAiSettingsView(true);
+  }, [openSettingsDialogInternal, openAiSettingsView]);
 
   // Support find-in-page (`hidden="until-found"`) switching to the matched top-level tab
   const hasAiCfg = Boolean(config?.ai);
@@ -856,6 +979,7 @@ export function App() {
     if (!dialog) return;
 
     const onClose = () => {
+      clearShortcutHighlight();
       dialog.removeAttribute("data-closing");
       dialog.returnValue = "";
       settingsViewRef.current = "main";
@@ -865,6 +989,13 @@ export function App() {
         shortcutSubmittingRef.current = false;
         setRecordingAction(null);
         void invoke("set_shortcuts_paused", { paused: false }).catch(() => {});
+      }
+      const opener = settingsOpenerRef.current;
+      settingsOpenerRef.current = null;
+      if (opener?.isConnected) {
+        window.requestAnimationFrame(() => {
+          opener.focus({ preventScroll: true });
+        });
       }
     };
     dialog.addEventListener("close", onClose);
@@ -1014,7 +1145,12 @@ export function App() {
         dialog.removeEventListener("pointerup", onPointerUp);
       }
     };
-  }, [closeSettingsDialog, returnToSettingsMain, stopShortcutRecording]);
+  }, [
+    clearShortcutHighlight,
+    closeSettingsDialog,
+    returnToSettingsMain,
+    stopShortcutRecording,
+  ]);
 
   // Initial bootstrap: load theme, locale, version, devices, config, and first telemetry BEFORE showing
   // the main window so startup never flashes white or placeholder defaults.
@@ -1199,7 +1335,7 @@ export function App() {
   };
 
   const handleLanguageChange = async (nextPref: LanguagePreference) => {
-    setAutostartError(null);
+    setLanguageError(null);
     const prevPref = configRef.current?.language ?? "auto";
     const prevLocale = locale;
     const optimisticLocale: Locale =
@@ -1220,7 +1356,7 @@ export function App() {
     } catch (err) {
       setConfig((prev) => (prev ? { ...prev, language: prevPref } : prev));
       setLocale(prevLocale);
-      setAutostartError(
+      setLanguageError(
         tRef.current.errors.switchLanguageFailed(formatIpcError(err))
       );
     }
@@ -1423,6 +1559,11 @@ export function App() {
         accelerator: null,
       });
       setConfig(updated);
+      window.requestAnimationFrame(() => {
+        document
+          .getElementById(`${uid}-sc-key-${action}`)
+          ?.focus({ preventScroll: true });
+      });
     } catch (err) {
       setShortcutError(formatIpcError(err));
     }
@@ -1620,7 +1761,7 @@ export function App() {
   const aiCfg = config?.ai;
   const aiProviderLabel = aiCfg
     ? formatProviderName(aiCfg.provider, t)
-    : "Google Gemini";
+    : "Gemini";
   const aiHasKeyOrCustom = aiCfg
     ? aiCfg.provider === "custom_openai" ||
       hasKeyForProvider(aiKeyStatus, aiCfg.provider)
@@ -1857,50 +1998,6 @@ export function App() {
             )}
           </div>
         </header>
-      </div>
-
-      <div
-        className="app-scroll-body"
-        onScroll={(e) => {
-          topbarRef.current?.toggleAttribute(
-            "data-scrolled",
-            e.currentTarget.scrollTop > 2
-          );
-        }}
-      >
-        <main className="main-stack">
-        {connState === "waiting_device" && (
-          <div className="status-banner" role="status">
-            <span className="status-banner-dot" aria-hidden="true" />
-            <span>
-              <strong>{t.banners.waitingMicPrefix}</strong>
-              {telemetry?.waiting_device_name
-                ? t.banners.waitingNamedMic(telemetry.waiting_device_name)
-                : t.banners.waitingAnyMic}
-            </span>
-          </div>
-        )}
-
-        {connState === "reconnecting" && (
-          <div className="status-banner" role="status">
-            <span className="status-banner-dot" aria-hidden="true" />
-            <span>{t.banners.reconnectingStream}</span>
-          </div>
-        )}
-
-        {(actionError || telemetry?.last_error) && (
-          <div className="error-banner" role="alert">
-            <TriangleAlert
-              size={13}
-              aria-hidden="true"
-              style={{
-                verticalAlign: "text-bottom",
-                marginInlineEnd: "0.3rem",
-              }}
-            />
-            {actionError ?? telemetry?.last_error}
-          </div>
-        )}
 
         {aiReady && (
           <div
@@ -1929,8 +2026,9 @@ export function App() {
                 ? ({ focusgroupstart: "" } as Record<string, string>)
                 : {})}
             >
-              <Sliders size={13} aria-hidden="true" />
-              <span>{t.tabs.audioTab}</span>
+              <span className="tab-btn-content">
+                <span>{t.tabs.audioTab}</span>
+              </span>
             </button>
             <button
               ref={aiTabRef}
@@ -1950,1084 +2048,1217 @@ export function App() {
                 ? ({ focusgroupstart: "" } as Record<string, string>)
                 : {})}
             >
-              <Sparkles size={13} aria-hidden="true" />
-              <span>{t.tabs.aiTab}</span>
-              {(dictRecording || dictProcessing || replayProcessing) && (
-                <span
-                  className={`tab-live-dot ${
-                    dictRecording ? "is-rec" : "is-proc"
-                  }`}
-                  aria-hidden="true"
-                />
-              )}
+              <span className="tab-btn-content">
+                <span>{t.tabs.aiTab}</span>
+                {(dictRecording || dictProcessing || replayProcessing) && (
+                  <>
+                    <span
+                      className={`tab-live-dot ${
+                        dictRecording ? "is-rec" : "is-proc"
+                      }`}
+                      aria-hidden="true"
+                    />
+                    <span className="visually-hidden">
+                      {dictRecording
+                        ? t.aiAssist.recordingControlsAria
+                        : dictProcessing
+                        ? t.aiAssist.processingLabel
+                        : t.aiAssist.replayProcessingLabel}
+                    </span>
+                  </>
+                )}
+              </span>
             </button>
           </div>
         )}
+      </div>
 
-        <div className="tab-panels-host">
-          <div
-            ref={audioPanelRef}
-            role={aiReady ? "tabpanel" : undefined}
-            aria-labelledby={aiReady ? audioTabId : undefined}
-            {...(aiReady && effectiveMainTab !== "audio"
-              ? ({ hidden: "until-found" } as Record<string, string>)
-              : {})}
-          >
-            <div className="tabpanel-stack">
-        {/* Primary Noise Cancellation Switch, Mic Mute & Live Meters */}
-        <section
-          className={`card hero-card ${micMuted ? "is-muted" : ""}`}
-          aria-labelledby={`${uid}-hero-heading`}
-        >
-          <div className="hero-top">
-            <div className="hero-title-row">
-              <span className="hero-icon-box" aria-hidden="true">
-                <AudioLines size={15} />
-              </span>
-              <label
-                id={`${uid}-hero-heading`}
-                htmlFor={ncSwitchId}
-                className="hero-title"
-              >
-                {t.hero.title}
-              </label>
-              <span
-                className={`nc-state-pill ${ncEnabled ? "on" : "off"}`}
-                aria-hidden="true"
-              >
-                <span className="nc-state-dot" />
-                <span>{ncEnabled ? t.hero.stateOn : t.hero.stateBypass}</span>
-              </span>
-            </div>
-            <input
-              id={ncSwitchId}
-              name="nc_enabled"
-              type="checkbox"
-              role={supportsNativeSwitch ? undefined : "switch"}
-              className="nc-toggle"
-              checked={ncEnabled}
-              onChange={(e) => void handleToggleNc(e.currentTarget.checked)}
-              {...({ switch: "" } as Record<string, string>)}
-            />
-          </div>
-
-          <div className="hero-mute-row">
-            <div className="hero-mute-info">
-              <span
-                className={`mute-status-dot ${micMuted ? "is-muted" : ""}`}
-                aria-hidden="true"
-              />
-              <span className="hero-mute-label">
-                {micMuted ? t.hero.micMutedLabel : t.hero.micLiveLabel}
-              </span>
-              <HeroInlineStats />
-              {config?.shortcut_toggle_mute && (
-                <kbd className="inline-kbd">
-                  {formatShortcutLabel(
-                    config.shortcut_toggle_mute,
-                    isMac,
-                    t.settings.unassigned
-                  )}
-                </kbd>
-              )}
-            </div>
-            <button
-              type="button"
-              className={`mute-pill-btn ${micMuted ? "is-muted" : ""}`}
-              aria-pressed={micMuted}
-              onClick={() => void handleToggleMute()}
-            >
-              {micMuted ? (
-                <MicOff size={12} aria-hidden="true" />
-              ) : (
-                <Mic size={12} aria-hidden="true" />
-              )}
-              <span>{micMuted ? t.hero.unmuteBtn : t.hero.muteBtn}</span>
-            </button>
-          </div>
-
-          <HeroLiveMeters
-            inputMeterId={inputMeterId}
-            outputMeterId={outputMeterId}
-            ncEnabled={ncEnabled}
-            micMuted={micMuted}
-            t={t}
-          />
-        </section>
-
-        {/* Audio Device Routing */}
-        <section className="card" aria-labelledby={`${uid}-routing-heading`}>
-          <div className="section-header">
-            <h2 id={`${uid}-routing-heading`} className="section-title">
-              <Waves size={14} aria-hidden="true" />
-              <span>{t.routing.sectionTitle}</span>
-            </h2>
-            <span
-              className={`status-indicator ${
-                telemetry?.virtual_out_connected ? "connected" : ""
-              }`}
-            >
-              <span className="status-dot" aria-hidden="true" />
+      <div className="app-scroll-body">
+        <main className="main-sheet">
+          {connState === "waiting_device" && (
+            <div className="sheet-banner" role="status">
+              <span className="sheet-banner-dot" aria-hidden="true" />
               <span>
-                {telemetry?.virtual_out_connected
-                  ? t.routing.statusVirtualActive
-                  : t.routing.statusStandaloneTest}
+                <strong>{t.banners.waitingMicPrefix}</strong>
+                {telemetry?.waiting_device_name
+                  ? t.banners.waitingNamedMic(telemetry.waiting_device_name)
+                  : t.banners.waitingAnyMic}
               </span>
-            </span>
-          </div>
-
-          <div className="field">
-            <label htmlFor={micSelectId} className="field-label">
-              {t.routing.inputMicLabel}
-            </label>
-            <select
-              id={micSelectId}
-              name="input_device"
-              className="brand-select"
-              value={config?.input_device ?? ""}
-              onChange={(e) =>
-                void handleDeviceChange(
-                  e.target.value || null,
-                  config?.output_device ?? null,
-                  config?.monitor_device ?? null
-                )
-              }
-            >
-              <option value="">{t.routing.defaultMicOption}</option>
-              {configuredInputMissing && config?.input_device && (
-                <option value={config.input_device}>
-                  {config.input_device} {t.routing.disconnectedSuffix}
-                </option>
-              )}
-              {devices?.inputs.map((d) => (
-                <option key={d.name} value={d.name}>
-                  {d.is_default ? "★ " : ""}
-                  {d.name} ({Math.round(d.sample_rate / 1000)}kHz)
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div className="field">
-            <label htmlFor={virtSelectId} className="field-label">
-              {t.routing.virtualOutLabel}
-            </label>
-            <select
-              id={virtSelectId}
-              name="output_device"
-              className="brand-select"
-              value={config?.output_device ?? ""}
-              onChange={(e) =>
-                void handleDeviceChange(
-                  config?.input_device ?? null,
-                  e.target.value || null,
-                  config?.monitor_device ?? null
-                )
-              }
-            >
-              <option value="">{t.routing.noVirtualOutOption}</option>
-              {configuredOutputMissing && config?.output_device && (
-                <option value={config.output_device}>
-                  {config.output_device} {t.routing.disconnectedSuffix}
-                </option>
-              )}
-              {devices?.outputs.map((d) => (
-                <option key={d.name} value={d.name}>
-                  {d.is_virtual_cable
-                    ? t.routing.recommendedVirtualPrefix
-                    : ""}
-                  {d.name}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          {devices && !devices.has_virtual_cable && (
-            <div className="notice-banner">
-              <p>
-                <TriangleAlert
-                  size={13}
-                  aria-hidden="true"
-                  style={{
-                    verticalAlign: "text-bottom",
-                    marginInlineEnd: "0.3rem",
-                  }}
-                />
-                <strong>{t.routing.driverMissingTitle}</strong>
-                <br />
-                {locale === "ja" ? (
-                  isMac ? (
-                    <>
-                      同梱の MIT ライセンス仮想マイク（
-                      <code>Shizuka Virtual Mic</code>
-                      ）をワンクリックで導入できます（再起動不要）。
-                    </>
-                  ) : (
-                    <>
-                      VB-Audio 公式の WHQL 署名済み仮想ケーブル（Donationware:
-                      vb-audio.com）を自動取得・サイレント導入します。導入後は会議アプリのマイクに{" "}
-                      <code>CABLE Output</code> を選択してください。
-                    </>
-                  )
-                ) : isMac ? (
-                  <>
-                    Install the bundled MIT-licensed virtual mic (
-                    <code>Shizuka Virtual Mic</code>) in one click — no restart
-                    required.
-                  </>
-                ) : (
-                  <>
-                    Automatically downloads and installs the official
-                    WHQL-signed VB-CABLE driver (Donationware: vb-audio.com).
-                    After setup, select <code>CABLE Output</code> as your
-                    microphone in your call app.
-                  </>
-                )}
-              </p>
-              <button
-                type="button"
-                className="btn primary"
-                disabled={installingDriver}
-                onClick={() => void handleInstallVirtualDriver()}
-              >
-                {installingDriver ? (
-                  <progress
-                    className="loading-spinner"
-                    aria-label={t.routing.driverSpinnerAria}
-                  />
-                ) : (
-                  <Download size={14} aria-hidden="true" />
-                )}
-                <span>
-                  {installingDriver
-                    ? t.routing.driverInstallingBtn
-                    : isMac
-                    ? t.routing.driverInstallMacBtn
-                    : t.routing.driverInstallWinBtn}
-                </span>
-              </button>
             </div>
           )}
 
-          {installMessage && (
-            <div
-              className={installMessage.ok ? "success-banner" : "error-banner"}
-              role={installMessage.ok ? "status" : "alert"}
-            >
-              {installMessage.ok ? (
-                <CheckCircle2
-                  size={13}
-                  aria-hidden="true"
-                  style={{
-                    verticalAlign: "text-bottom",
-                    marginInlineEnd: "0.3rem",
-                  }}
-                />
-              ) : (
-                <TriangleAlert
-                  size={13}
-                  aria-hidden="true"
-                  style={{
-                    verticalAlign: "text-bottom",
-                    marginInlineEnd: "0.3rem",
-                  }}
-                />
-              )}
-              {installMessage.text}
+          {connState === "reconnecting" && (
+            <div className="sheet-banner" role="status">
+              <span className="sheet-banner-dot" aria-hidden="true" />
+              <span>{t.banners.reconnectingStream}</span>
             </div>
           )}
-        </section>
 
-        {/* Secondary Disclosure: Noise Suppression Strength, AI Model, HPF, AGC & VAD Gate */}
-        <details className="disclosure-card" open>
-          <summary>
-            <Sliders size={14} aria-hidden="true" />
-            <span>{t.tuning.sectionTitle}</span>
-            <span className="summary-meta">
-              {modelVariant === "standard"
-                ? t.tuning.modelStandard
-                : t.tuning.modelLowLatency}{" "}
-              · {attenValueText}
-            </span>
-          </summary>
-          <div className="disclosure-body">
-            <fieldset className="segmented-fieldset">
-              <legend className="fieldset-legend">
-                {t.tuning.aiModelLegend}
-              </legend>
-              <div className="segmented-grid">
-                <label
-                  htmlFor={modelStdId}
-                  className={`seg-option ${
-                    modelVariant === "standard" ? "is-selected" : ""
-                  }`}
-                >
-                  <input
-                    id={modelStdId}
-                    type="radio"
-                    name="model_variant"
-                    className="visually-hidden"
-                    checked={modelVariant === "standard"}
-                    onChange={() => void handleModelVariantChange("standard")}
-                  />
-                  <span>{t.tuning.modelStandard}</span>
-                </label>
-                <label
-                  htmlFor={modelLlId}
-                  className={`seg-option ${
-                    modelVariant === "low_latency" ? "is-selected" : ""
-                  }`}
-                >
-                  <input
-                    id={modelLlId}
-                    type="radio"
-                    name="model_variant"
-                    className="visually-hidden"
-                    checked={modelVariant === "low_latency"}
-                    onChange={() =>
-                      void handleModelVariantChange("low_latency")
-                    }
-                  />
-                  <span>{t.tuning.modelLowLatency}</span>
-                </label>
-              </div>
-            </fieldset>
-
-            <fieldset className="segmented-fieldset">
-              <legend className="fieldset-legend">
-                {t.tuning.presetLegend}
-              </legend>
-              <div className="segmented-grid">
-                <label
-                  htmlFor={presetNatId}
-                  className={`seg-option ${
-                    activePreset === "natural" ? "is-selected" : ""
-                  }`}
-                >
-                  <input
-                    id={presetNatId}
-                    type="radio"
-                    name="nc_preset"
-                    className="visually-hidden"
-                    checked={activePreset === "natural"}
-                    onChange={() =>
-                      void handleParamChange(
-                        24,
-                        0.0,
-                        gainDb,
-                        vadGateEnabled,
-                        vadThreshDb,
-                        hpfEnabled,
-                        agcEnabled,
-                        aecEnabled
-                      )
-                    }
-                  />
-                  <span>{t.tuning.presetNatural}</span>
-                </label>
-                <label
-                  htmlFor={presetBalId}
-                  className={`seg-option ${
-                    activePreset === "balanced" ? "is-selected" : ""
-                  }`}
-                >
-                  <input
-                    id={presetBalId}
-                    type="radio"
-                    name="nc_preset"
-                    className="visually-hidden"
-                    checked={activePreset === "balanced"}
-                    onChange={() =>
-                      void handleParamChange(
-                        65,
-                        0.0,
-                        gainDb,
-                        vadGateEnabled,
-                        vadThreshDb,
-                        hpfEnabled,
-                        agcEnabled,
-                        aecEnabled
-                      )
-                    }
-                  />
-                  <span>{t.tuning.presetBalanced}</span>
-                </label>
-                <label
-                  htmlFor={presetMaxId}
-                  className={`seg-option ${
-                    activePreset === "max" ? "is-selected" : ""
-                  }`}
-                >
-                  <input
-                    id={presetMaxId}
-                    type="radio"
-                    name="nc_preset"
-                    className="visually-hidden"
-                    checked={activePreset === "max"}
-                    onChange={() =>
-                      void handleParamChange(
-                        100,
-                        0.015,
-                        gainDb,
-                        vadGateEnabled,
-                        vadThreshDb,
-                        hpfEnabled,
-                        agcEnabled,
-                        aecEnabled
-                      )
-                    }
-                  />
-                  <span>{t.tuning.presetMax}</span>
-                </label>
-              </div>
-            </fieldset>
-
-            <div className="slider-row">
-              <div className="slider-top">
-                <label htmlFor={attenSliderId}>{t.tuning.attenLabel}</label>
-                <span className="slider-val">{attenValueText}</span>
-              </div>
-              <input
-                id={attenSliderId}
-                name="atten_lim_db"
-                type="range"
-                className="range-control"
-                min={10}
-                max={100}
-                step={1}
-                value={attenDb}
-                aria-valuetext={attenValueText}
-                style={sliderCssVars(attenDb, 10, 100)}
-                onChange={(e) =>
-                  void handleParamChange(
-                    Number(e.target.value),
-                    pfBeta,
-                    gainDb,
-                    vadGateEnabled,
-                    vadThreshDb,
-                    hpfEnabled,
-                    agcEnabled,
-                    aecEnabled
-                  )
-                }
-              />
+          {(actionError || telemetry?.last_error) && (
+            <div className="sheet-banner is-error" role="alert">
+              <TriangleAlert size={13} aria-hidden="true" />
+              <span>{actionError ?? telemetry?.last_error}</span>
             </div>
+          )}
 
-            <div className="slider-row">
-              <div className="slider-top">
-                <label htmlFor={gainSliderId}>{t.tuning.inputGainLabel}</label>
-                <span className="slider-val">{gainValueText}</span>
-              </div>
-              <input
-                id={gainSliderId}
-                name="input_gain_db"
-                type="range"
-                className="range-control"
-                min={-12}
-                max={12}
-                step={0.5}
-                value={gainDb}
-                aria-valuetext={gainValueText}
-                style={sliderCssVars(gainDb, -12, 12)}
-                onChange={(e) =>
-                  void handleParamChange(
-                    attenDb,
-                    pfBeta,
-                    Number(e.target.value),
-                    vadGateEnabled,
-                    vadThreshDb,
-                    hpfEnabled,
-                    agcEnabled,
-                    aecEnabled
-                  )
-                }
-              />
-            </div>
-
-            {/* Voice Conditioning Toggles: Low-Cut Filter, Auto Volume & Echo Cancellation */}
-            <div className="dsp-toggle-section">
-              <div className="dsp-toggle-row">
-                <div className="dsp-toggle-copy">
-                  <label htmlFor={hpfSwitchId} className="vad-title">
-                    {t.tuning.hpfTitle}
-                  </label>
-                  <span id={hpfHintId} className="field-hint">
-                    {t.tuning.hpfHint}
-                  </span>
-                </div>
-                <input
-                  id={hpfSwitchId}
-                  name="hpf_enabled"
-                  type="checkbox"
-                  role={supportsNativeSwitch ? undefined : "switch"}
-                  className="nc-toggle compact"
-                  checked={hpfEnabled}
-                  aria-describedby={hpfHintId}
-                  onChange={(e) =>
-                    void handleParamChange(
-                      attenDb,
-                      pfBeta,
-                      gainDb,
-                      vadGateEnabled,
-                      vadThreshDb,
-                      e.currentTarget.checked,
-                      agcEnabled,
-                      aecEnabled
-                    )
-                  }
-                  {...({ switch: "" } as Record<string, string>)}
-                />
-              </div>
-
-              <div className="dsp-toggle-row">
-                <div className="dsp-toggle-copy">
-                  <div className="vad-title-group">
-                    <label htmlFor={agcSwitchId} className="vad-title">
-                      {t.tuning.agcTitle}
-                    </label>
-                    {agcEnabled && <AgcLiveBadge />}
-                  </div>
-                  <span id={agcHintId} className="field-hint">
-                    {t.tuning.agcHint}
-                  </span>
-                </div>
-                <input
-                  id={agcSwitchId}
-                  name="agc_enabled"
-                  type="checkbox"
-                  role={supportsNativeSwitch ? undefined : "switch"}
-                  className="nc-toggle compact"
-                  checked={agcEnabled}
-                  aria-describedby={agcHintId}
-                  onChange={(e) =>
-                    void handleParamChange(
-                      attenDb,
-                      pfBeta,
-                      gainDb,
-                      vadGateEnabled,
-                      vadThreshDb,
-                      hpfEnabled,
-                      e.currentTarget.checked,
-                      aecEnabled
-                    )
-                  }
-                  {...({ switch: "" } as Record<string, string>)}
-                />
-              </div>
-
-              <div className="aec-toggle-block">
-                <div className="dsp-toggle-row">
-                  <div className="dsp-toggle-copy">
-                    <div className="vad-title-group">
-                      <label htmlFor={aecSwitchId} className="vad-title">
-                        {t.tuning.aecTitle}
-                      </label>
-                      {aecEnabled && (
-                        <AecLiveBadge
-                          liveMonitorEnabled={liveMonitorEnabled}
-                          t={t}
-                        />
-                      )}
-                    </div>
-                    <span id={aecHintId} className="field-hint">
-                      {t.tuning.aecHint}
-                    </span>
-                  </div>
-                  <input
-                    id={aecSwitchId}
-                    name="aec_enabled"
-                    type="checkbox"
-                    role={supportsNativeSwitch ? undefined : "switch"}
-                    className="nc-toggle compact"
-                    checked={aecEnabled}
-                    aria-describedby={aecHintId}
-                    onChange={(e) =>
-                      void handleParamChange(
-                        attenDb,
-                        pfBeta,
-                        gainDb,
-                        vadGateEnabled,
-                        vadThreshDb,
-                        hpfEnabled,
-                        agcEnabled,
-                        e.currentTarget.checked
-                      )
-                    }
-                    {...({ switch: "" } as Record<string, string>)}
-                  />
-                </div>
-
-                {aecEnabled && (
-                  <div className="aec-ref-subpanel">
-                    <label htmlFor={aecRefSelectId} className="field-label">
-                      {t.tuning.aecSpeakerLabel}
-                    </label>
-                    <div className="select-with-icon">
-                      <Volume2
-                        size={14}
-                        className="select-leading-icon"
-                        aria-hidden="true"
-                      />
-                      <select
-                        id={aecRefSelectId}
-                        name="aec_reference_device"
-                        className="brand-select has-leading-icon"
-                        value={config?.aec_reference_device ?? ""}
-                        aria-describedby={isMac ? aecRefHintId : undefined}
-                        onChange={(e) =>
-                          void handleAecReferenceChange(e.target.value || null)
-                        }
-                      >
-                        <option value="">
-                          {t.tuning.aecDefaultSpeakerOption}
-                        </option>
-                        {configuredAecRefMissing &&
-                          config?.aec_reference_device && (
-                            <option value={config.aec_reference_device}>
-                              {config.aec_reference_device}{" "}
-                              {t.routing.disconnectedSuffix}
-                            </option>
-                          )}
-                        {physicalOutputs.map((d) => (
-                          <option key={d.name} value={d.name}>
-                            {d.is_default ? "★ " : ""}
-                            {d.name}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                    {isMac && (
-                      <span id={aecRefHintId} className="field-hint">
-                        {t.tuning.aecMacPermissionHint}
-                      </span>
-                    )}
-                  </div>
-                )}
-              </div>
-            </div>
-
-            <div className="vad-section">
-              <div className="vad-header">
-                <div className="vad-title-group">
-                  <label htmlFor={vadSwitchId} className="vad-title">
-                    {t.tuning.vadTitle}
-                  </label>
-                  <VadLiveBadge
-                    vadGateEnabled={vadGateEnabled}
-                    ncEnabled={ncEnabled}
-                    t={t}
-                  />
-                </div>
-                <input
-                  id={vadSwitchId}
-                  name="vad_gate_enabled"
-                  type="checkbox"
-                  role={supportsNativeSwitch ? undefined : "switch"}
-                  className="nc-toggle compact"
-                  checked={vadGateEnabled}
-                  onChange={(e) =>
-                    void handleParamChange(
-                      attenDb,
-                      pfBeta,
-                      gainDb,
-                      e.currentTarget.checked,
-                      vadThreshDb,
-                      hpfEnabled,
-                      agcEnabled,
-                      aecEnabled
-                    )
-                  }
-                  {...({ switch: "" } as Record<string, string>)}
-                />
-              </div>
-
-              <div className="slider-row">
-                <div className="slider-top">
-                  <label htmlFor={vadSliderId}>{t.tuning.vadSliderLabel}</label>
-                  <span className="slider-val">{vadValueText}</span>
-                </div>
-                <span id={vadHintId} className="field-hint">
-                  {t.tuning.vadSliderHint}
-                </span>
-                <input
-                  id={vadSliderId}
-                  name="vad_threshold_db"
-                  type="range"
-                  className="range-control"
-                  min={-15}
-                  max={8}
-                  step={0.5}
-                  value={vadThreshDb}
-                  disabled={!vadGateEnabled}
-                  aria-valuetext={vadValueText}
-                  aria-describedby={vadHintId}
-                  style={sliderCssVars(vadThreshDb, -15, 8)}
-                  onChange={(e) =>
-                    void handleParamChange(
-                      attenDb,
-                      pfBeta,
-                      gainDb,
-                      vadGateEnabled,
-                      Number(e.target.value),
-                      hpfEnabled,
-                      agcEnabled,
-                      aecEnabled
-                    )
-                  }
-                />
-              </div>
-            </div>
-
-            <div className="vad-section voice-gate-section">
-              <div className="dsp-toggle-row">
-                <div className="dsp-toggle-copy">
-                  <div className="vad-title-group">
-                    <label htmlFor={voiceGateSwitchId} className="vad-title">
-                      {t.tuning.voiceGateTitle}
-                    </label>
-                    <VoiceGateLiveBadge
-                      voiceGateEnabled={voiceGateEnabled}
-                      hasVoiceProfile={hasVoiceProfile}
-                      ncEnabled={ncEnabled}
-                      t={t}
-                    />
-                  </div>
-                  <span id={voiceGateHintId} className="field-hint">
-                    {t.tuning.voiceGateHint}
-                  </span>
-                </div>
-                <input
-                  id={voiceGateSwitchId}
-                  name="voice_gate_enabled"
-                  type="checkbox"
-                  role={supportsNativeSwitch ? undefined : "switch"}
-                  className="nc-toggle compact"
-                  checked={voiceGateEnabled}
-                  aria-describedby={voiceGateHintId}
-                  onChange={(e) =>
-                    void handleVoiceGateChange(
-                      e.currentTarget.checked,
-                      voiceGateThresh
-                    )
-                  }
-                  {...({ switch: "" } as Record<string, string>)}
-                />
-              </div>
-
-              {(voiceGateEnabled || hasVoiceProfile) && (
-                <div className="voice-enroll-box">
-                  {hasVoiceProfile ? (
-                    <div className="voice-enroll-registered">
-                      <div className="voice-enroll-status">
-                        <CheckCircle2
-                          size={13}
-                          className="voice-enroll-check"
-                          aria-hidden="true"
-                        />
-                        <span role="status">{t.tuning.voiceEnrolledStatus}</span>
-                      </div>
-                      <button
-                        type="button"
-                        className="shortcut-record-btn"
-                        onClick={() => void handleResetVoiceProfile()}
-                      >
-                        <RefreshCw size={12} aria-hidden="true" />
-                        <span>{t.tuning.voiceRelearnBtn}</span>
-                      </button>
-                    </div>
-                  ) : (
-                    <VoiceAutoLearnProgress
-                      progressId={voiceEnrollProgressId}
-                      t={t}
-                    />
-                  )}
-                </div>
-              )}
-
-              {hasVoiceProfile && (
-                <div className="slider-row">
-                  <div className="slider-top">
-                    <label htmlFor={voiceGateSliderId}>
-                      {t.tuning.voiceStrictnessLabel}
-                    </label>
-                    <span className="slider-val">{voiceGateValueText}</span>
-                  </div>
-                  <span id={voiceGateSliderHintId} className="field-hint">
-                    {t.tuning.voiceStrictnessHint}
-                  </span>
-                  <input
-                    id={voiceGateSliderId}
-                    name="voice_gate_threshold"
-                    type="range"
-                    className="range-control"
-                    min={0.16}
-                    max={0.4}
-                    step={0.01}
-                    value={voiceGateThresh}
-                    disabled={!voiceGateEnabled}
-                    aria-valuetext={voiceGateValueText}
-                    aria-describedby={voiceGateSliderHintId}
-                    style={sliderCssVars(voiceGateThresh, 0.16, 0.4)}
-                    onChange={(e) =>
-                      void handleVoiceGateChange(
-                        voiceGateEnabled,
-                        Number(e.target.value)
-                      )
-                    }
-                  />
-                </div>
-              )}
-            </div>
-
-            <div className="tuning-reset-footer">
-              <button
-                type="button"
-                className="shortcut-record-btn tuning-reset-btn"
-                disabled={!isTuningModified}
-                onClick={() => void handleResetTuningDefaults()}
-              >
-                <RotateCcw size={12} aria-hidden="true" />
-                <span>
-                  {isTuningModified
-                    ? t.tuning.resetDefaultsBtn
-                    : t.tuning.alreadyDefaultBtn}
-                </span>
-              </button>
-            </div>
-          </div>
-        </details>
-
-        {/* Secondary Disclosure: Discord-Style Real-Time Mic Test */}
-        <details className="disclosure-card" open>
-          <summary>
-            <Headphones size={14} aria-hidden="true" />
-            <span>{t.micTest.sectionTitle}</span>
-            {liveMonitorEnabled && (
-              <span className="test-live-pill" aria-hidden="true">
-                <span className="test-live-dot" />
-                <span>{t.micTest.testingBadge}</span>
-              </span>
-            )}
-          </summary>
-          <div className="disclosure-body mic-test-body">
-            {/* Row 1: Icon-only Transport Button + Discord-style Segmented Vertical Bar Meter */}
-            <div className="mic-test-bar-row">
-              <button
-                type="button"
-                className={`mic-test-btn ${
-                  liveMonitorEnabled ? "is-active" : ""
-                }`}
-                aria-pressed={liveMonitorEnabled}
-                aria-label={
-                  liveMonitorEnabled ? t.micTest.stopAria : t.micTest.startAria
-                }
-                onClick={() => void handleToggleLiveMonitor()}
-              >
-                {liveMonitorEnabled ? (
-                  <Square size={13} fill="currentColor" aria-hidden="true" />
-                ) : (
-                  <Play size={14} fill="currentColor" aria-hidden="true" />
-                )}
-              </button>
-              <label htmlFor={monMeterId} className="visually-hidden">
-                {t.micTest.meterLabel}
-              </label>
-              <MicTestLiveMeter
-                monMeterId={monMeterId}
-                liveMonitorEnabled={liveMonitorEnabled}
-                t={t}
-              />
-            </div>
-
-            {/* Row 2: Instant Denoised / Raw Audio A/B Toggle */}
-            <fieldset className="segmented-fieldset mic-test-mode">
-              <legend className="visually-hidden">
-                {t.micTest.modeLegend}
-              </legend>
-              <div className="segmented-grid">
-                <label
-                  htmlFor={monCleanId}
-                  className={`seg-option ${monitorClean ? "is-selected" : ""}`}
-                >
-                  <input
-                    id={monCleanId}
-                    type="radio"
-                    name="mic_test_mode"
-                    className="visually-hidden"
-                    checked={monitorClean}
-                    onChange={() => void handleMonitorModeChange(true)}
-                  />
-                  <span>{t.micTest.modeDenoised}</span>
-                </label>
-                <label
-                  htmlFor={monRawId}
-                  className={`seg-option ${!monitorClean ? "is-selected" : ""}`}
-                >
-                  <input
-                    id={monRawId}
-                    type="radio"
-                    name="mic_test_mode"
-                    className="visually-hidden"
-                    checked={!monitorClean}
-                    onChange={() => void handleMonitorModeChange(false)}
-                  />
-                  <span>{t.micTest.modeRaw}</span>
-                </label>
-              </div>
-            </fieldset>
-
-            {/* Row 3: Compact Inline Output Volume Gauge */}
-            <div className="inline-volume-row">
-              <label htmlFor={monVolSliderId} className="inline-vol-icon">
-                {monVolPct === 0 ? (
-                  <VolumeX size={15} aria-hidden="true" />
-                ) : (
-                  <Volume2 size={15} aria-hidden="true" />
-                )}
-                <span className="visually-hidden">{t.micTest.volumeLabel}</span>
-              </label>
-              <input
-                id={monVolSliderId}
-                name="monitor_volume"
-                type="range"
-                className="range-control inline-range"
-                min={0}
-                max={100}
-                step={1}
-                value={monVolPct}
-                aria-valuetext={`${monVolPct}%`}
-                style={sliderCssVars(monVolPct, 0, 100)}
-                onChange={(e) =>
-                  void handleMonitorVolumeChange(Number(e.target.value))
-                }
-              />
-              <span className="inline-vol-val" aria-hidden="true">
-                {monVolPct}%
-              </span>
-            </div>
-
-            {/* Row 4: Compact Speaker / Headphone Dropdown */}
-            <div className="select-with-icon">
-              <label htmlFor={monSelectId} className="visually-hidden">
-                {t.micTest.speakerLabel}
-              </label>
-              <Volume2
-                size={14}
-                className="select-leading-icon"
-                aria-hidden="true"
-              />
-              <select
-                id={monSelectId}
-                name="monitor_device"
-                className="brand-select has-leading-icon"
-                value={config?.monitor_device ?? ""}
-                onChange={(e) =>
-                  void handleDeviceChange(
-                    config?.input_device ?? null,
-                    config?.output_device ?? null,
-                    e.target.value || null
-                  )
-                }
-              >
-                <option value="">{t.micTest.defaultSpeakerOption}</option>
-                {configuredMonitorMissing && config?.monitor_device && (
-                  <option value={config.monitor_device}>
-                    {config.monitor_device} {t.routing.disconnectedSuffix}
-                  </option>
-                )}
-                {physicalOutputs.map((d) => (
-                  <option key={d.name} value={d.name}>
-                    {d.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            {aiReady && (
-              <AiSoundDiagnosisBox
-                streamRunning={telemetry?.stream_running ?? false}
-                currentParams={{
-                  input_gain_db: gainDb,
-                  atten_lim_db: attenDb,
-                  hpf_enabled: hpfEnabled,
-                  agc_enabled: agcEnabled,
-                  vad_gate_enabled: vadGateEnabled,
-                  vad_threshold_db: vadThreshDb,
-                }}
-                t={t}
-                onApplyRecommended={async (rec) => {
-                  await handleParamChange(
-                    rec.atten_lim_db,
-                    rec.atten_lim_db >= 99 ? 0.015 : 0.0,
-                    rec.input_gain_db,
-                    rec.vad_gate_enabled,
-                    rec.vad_threshold_db,
-                    rec.hpf_enabled,
-                    rec.agc_enabled,
-                    aecEnabled
-                  );
-                }}
-              />
-            )}
-          </div>
-        </details>
-            </div>
-          </div>
-
-          {aiReady && aiCfg && (
+          <div className="tab-panels-host">
             <div
-              ref={aiPanelRef}
-              role="tabpanel"
-              aria-labelledby={aiTabId}
-              {...(effectiveMainTab !== "ai"
+              ref={audioPanelRef}
+              role={aiReady ? "tabpanel" : undefined}
+              aria-labelledby={aiReady ? audioTabId : undefined}
+              {...(aiReady && effectiveMainTab !== "audio"
                 ? ({ hidden: "until-found" } as Record<string, string>)
                 : {})}
             >
-              <AiAssistTab
-                ai={aiCfg}
-                streamRunning={telemetry?.stream_running ?? false}
-                dictRecording={dictRecording}
-                dictProcessing={dictProcessing}
-                dictMutedVirtual={dictMutedVirtual}
-                replayProcessing={replayProcessing}
-                shortcutLabel={
-                  config?.shortcut_toggle_dictation
-                    ? formatShortcutLabel(
-                        config.shortcut_toggle_dictation,
-                        isMac,
-                        t.settings.unassigned
-                      )
-                    : null
-                }
-                replayShortcutLabel={
-                  config?.shortcut_summarize_replay
-                    ? formatShortcutLabel(
-                        config.shortcut_summarize_replay,
-                        isMac,
-                        t.settings.unassigned
-                      )
-                    : null
-                }
-                t={t}
-                onConfigUpdated={setConfig}
-                onOpenAiSettings={openAiSettingsModal}
-                onOpenShortcutsSettings={openSettingsDialog}
-              />
-            </div>
-          )}
-        </div>
-      </main>
+              <div className="sheet-panel">
+                {/* Primary Noise Cancellation Switch, Mic Mute & Live Meters */}
+                <section
+                  className={`sheet-band hero-band ${
+                    micMuted ? "is-muted" : ""
+                  }`}
+                  aria-labelledby={`${uid}-hero-heading`}
+                >
+                  <div className="hero-primary-row">
+                    <label
+                      id={`${uid}-hero-heading`}
+                      htmlFor={ncSwitchId}
+                      className="sheet-heading"
+                    >
+                      {t.hero.title}
+                    </label>
+                    <input
+                      id={ncSwitchId}
+                      name="nc_enabled"
+                      type="checkbox"
+                      role={supportsNativeSwitch ? undefined : "switch"}
+                      className="nc-toggle"
+                      checked={ncEnabled}
+                      onChange={(e) =>
+                        void handleToggleNc(e.currentTarget.checked)
+                      }
+                      {...({ switch: "" } as Record<string, string>)}
+                    />
+                  </div>
 
-      <footer className="footer-bar">
-        <span>{t.footer.closeRunsInBackground}</span>
-        <button
-          type="button"
-          className="quit-btn"
-          onClick={() => void handleQuit()}
-        >
-          {t.footer.quitBtn}
-        </button>
-      </footer>
+                  <div className="hero-mute-row">
+                    <div className="hero-mute-meta">
+                      <span className="hero-mute-label">
+                        {t.hero.micInputLabel}
+                      </span>
+                      {(() => {
+                        const muteShortcutLabel = config?.shortcut_toggle_mute
+                          ? formatShortcutLabel(
+                              config.shortcut_toggle_mute,
+                              isMac,
+                              t.settings.unassigned,
+                              true
+                            )
+                          : null;
+                        return (
+                          <button
+                            type="button"
+                            className={`sheet-inline-link ${
+                              muteShortcutLabel ? "is-shortcut" : ""
+                            }`}
+                            onClick={() =>
+                              openShortcutSettingsFor("toggle_mute")
+                            }
+                            aria-label={
+                              muteShortcutLabel
+                                ? t.hero.changeMuteShortcutAria(
+                                    muteShortcutLabel
+                                  )
+                                : t.hero.setMuteShortcutAria
+                            }
+                            title={
+                              muteShortcutLabel
+                                ? t.settings.shortcutClickToChange
+                                : undefined
+                            }
+                          >
+                            {muteShortcutLabel ? (
+                              <kbd>{muteShortcutLabel}</kbd>
+                            ) : (
+                              t.aiAssist.assignShortcutBtn
+                            )}
+                          </button>
+                        );
+                      })()}
+                    </div>
+                    <button
+                      type="button"
+                      className={`sheet-btn mute-btn ${
+                        micMuted ? "is-muted" : ""
+                      }`}
+                      aria-pressed={micMuted}
+                      onClick={() => void handleToggleMute()}
+                    >
+                      {micMuted ? (
+                        <MicOff size={13} aria-hidden="true" />
+                      ) : (
+                        <Mic size={13} aria-hidden="true" />
+                      )}
+                      <span className="btn-label-sizer-wrap">
+                        <span className="btn-label-sizer" aria-hidden="true">
+                          {t.hero.unmuteBtn}
+                        </span>
+                        <span className="btn-label-sizer" aria-hidden="true">
+                          {t.hero.muteBtn}
+                        </span>
+                        <span className="btn-label-live">
+                          {micMuted ? t.hero.unmuteBtn : t.hero.muteBtn}
+                        </span>
+                      </span>
+                    </button>
+                  </div>
+
+                  <HeroLiveMeters
+                    inputMeterId={inputMeterId}
+                    outputMeterId={outputMeterId}
+                    ncEnabled={ncEnabled}
+                    micMuted={micMuted}
+                    t={t}
+                  />
+                </section>
+
+                {/* Audio Device Routing */}
+                <section
+                  className="sheet-band routing-band"
+                  aria-labelledby={`${uid}-routing-heading`}
+                >
+                  <div className="sheet-band-header">
+                    <h2 id={`${uid}-routing-heading`} className="sheet-heading">
+                      {t.routing.sectionTitle}
+                    </h2>
+                    <span className="sheet-notice-amber" role="status">
+                      {telemetry && !telemetry.virtual_out_connected && (
+                        <>
+                          <TriangleAlert size={13} aria-hidden="true" />
+                          <span>{t.routing.testOnlyNotice}</span>
+                        </>
+                      )}
+                    </span>
+                  </div>
+
+                  <div className="sheet-field">
+                    <label htmlFor={micSelectId} className="sheet-field-label">
+                      {t.routing.inputMicLabel}
+                    </label>
+                    <select
+                      id={micSelectId}
+                      name="input_device"
+                      className="brand-select"
+                      value={config?.input_device ?? ""}
+                      onChange={(e) =>
+                        void handleDeviceChange(
+                          e.target.value || null,
+                          config?.output_device ?? null,
+                          config?.monitor_device ?? null
+                        )
+                      }
+                    >
+                      <option value="">{t.routing.defaultMicOption}</option>
+                      {configuredInputMissing && config?.input_device && (
+                        <option value={config.input_device}>
+                          {config.input_device} {t.routing.disconnectedSuffix}
+                        </option>
+                      )}
+                      {devices?.inputs.map((d) => (
+                        <option key={d.name} value={d.name}>
+                          {d.is_default
+                            ? `${d.name}${t.routing.defaultSuffix}`
+                            : d.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="sheet-field">
+                    <label htmlFor={virtSelectId} className="sheet-field-label">
+                      {t.routing.virtualOutLabel}
+                    </label>
+                    <select
+                      id={virtSelectId}
+                      name="output_device"
+                      className="brand-select"
+                      value={config?.output_device ?? ""}
+                      onChange={(e) =>
+                        void handleDeviceChange(
+                          config?.input_device ?? null,
+                          e.target.value || null,
+                          config?.monitor_device ?? null
+                        )
+                      }
+                    >
+                      <option value="">{t.routing.noVirtualOutOption}</option>
+                      {configuredOutputMissing && config?.output_device && (
+                        <option value={config.output_device}>
+                          {config.output_device} {t.routing.disconnectedSuffix}
+                        </option>
+                      )}
+                      {[...(devices?.outputs ?? [])]
+                        .sort(
+                          (a, b) =>
+                            Number(b.is_virtual_cable) -
+                            Number(a.is_virtual_cable)
+                        )
+                        .map((d) => (
+                          <option key={d.name} value={d.name}>
+                            {d.is_virtual_cable
+                              ? `${d.name}${t.routing.recommendedSuffix}`
+                              : d.name}
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+
+                  {devices && !devices.has_virtual_cable && (
+                    <div className="notice-banner">
+                      <p>
+                        <TriangleAlert
+                          size={13}
+                          aria-hidden="true"
+                          style={{
+                            verticalAlign: "text-bottom",
+                            marginInlineEnd: "0.3rem",
+                          }}
+                        />
+                        <strong>{t.routing.driverMissingTitle}</strong>
+                        <br />
+                        {locale === "ja" ? (
+                          isMac ? (
+                            <>
+                              同梱の MIT ライセンス仮想マイク（
+                              <code>Shizuka Virtual Mic</code>
+                              ）をワンクリックで導入できます（再起動不要）。
+                            </>
+                          ) : (
+                            <>
+                              VB-Audio 公式の WHQL 署名済み仮想ケーブル（Donationware:
+                              vb-audio.com）を自動取得・サイレント導入します。導入後は会議アプリのマイクに{" "}
+                              <code>CABLE Output</code> を選択してください。
+                            </>
+                          )
+                        ) : isMac ? (
+                          <>
+                            Install the bundled MIT-licensed virtual mic (
+                            <code>Shizuka Virtual Mic</code>) in one click, with
+                            no restart required.
+                          </>
+                        ) : (
+                          <>
+                            Automatically downloads and installs the official
+                            WHQL-signed VB-CABLE driver (Donationware:
+                            vb-audio.com). After setup, select{" "}
+                            <code>CABLE Output</code> as your microphone in your
+                            call app.
+                          </>
+                        )}
+                      </p>
+                      <button
+                        type="button"
+                        className="sheet-btn primary"
+                        disabled={installingDriver}
+                        onClick={() => void handleInstallVirtualDriver()}
+                      >
+                        {installingDriver ? (
+                          <progress
+                            className="loading-spinner"
+                            aria-label={t.routing.driverSpinnerAria}
+                          />
+                        ) : (
+                          <Download size={14} aria-hidden="true" />
+                        )}
+                        <span>
+                          {installingDriver
+                            ? t.routing.driverInstallingBtn
+                            : isMac
+                            ? t.routing.driverInstallMacBtn
+                            : t.routing.driverInstallWinBtn}
+                        </span>
+                      </button>
+                    </div>
+                  )}
+
+                  {installMessage && (
+                    <div
+                      className={
+                        installMessage.ok
+                          ? "sheet-inline-notice"
+                          : "sheet-inline-error"
+                      }
+                      role={installMessage.ok ? "status" : "alert"}
+                    >
+                      {installMessage.ok ? (
+                        <CheckCircle2 size={13} aria-hidden="true" />
+                      ) : (
+                        <TriangleAlert size={13} aria-hidden="true" />
+                      )}
+                      <span>{installMessage.text}</span>
+                    </div>
+                  )}
+                </section>
+
+                {/* Secondary Disclosure: Noise Suppression Strength, AI Model, HPF, AGC & VAD Gate */}
+                <details className="sheet-disclosure">
+                  <summary className="sheet-disclosure-summary">
+                    <ChevronRight
+                      size={14}
+                      className="sheet-disclosure-chevron"
+                      aria-hidden="true"
+                    />
+                    <span className="sheet-heading">
+                      {t.tuning.sectionTitle}
+                    </span>
+                    <span className="sheet-disclosure-meta">
+                      {modelVariant === "standard"
+                        ? t.tuning.modelStandard
+                        : t.tuning.modelLowLatency}{" "}
+                      · {attenDb.toFixed(0)} dB
+                    </span>
+                  </summary>
+                  <div className="sheet-disclosure-body">
+                    <div className="sheet-cell sheet-seg-cell">
+                      <fieldset className="segmented-fieldset">
+                        <legend className="fieldset-legend">
+                          {t.tuning.aiModelLegend}
+                        </legend>
+                        <div className="segmented-grid">
+                          <label
+                            htmlFor={modelStdId}
+                            className={`seg-option ${
+                              modelVariant === "standard" ? "is-selected" : ""
+                            }`}
+                          >
+                            <input
+                              id={modelStdId}
+                              type="radio"
+                              name="model_variant"
+                              className="visually-hidden"
+                              checked={modelVariant === "standard"}
+                              onChange={() =>
+                                void handleModelVariantChange("standard")
+                              }
+                            />
+                            <span>{t.tuning.modelStandard}</span>
+                          </label>
+                          <label
+                            htmlFor={modelLlId}
+                            className={`seg-option ${
+                              modelVariant === "low_latency"
+                                ? "is-selected"
+                                : ""
+                            }`}
+                          >
+                            <input
+                              id={modelLlId}
+                              type="radio"
+                              name="model_variant"
+                              className="visually-hidden"
+                              checked={modelVariant === "low_latency"}
+                              onChange={() =>
+                                void handleModelVariantChange("low_latency")
+                              }
+                            />
+                            <span>{t.tuning.modelLowLatency}</span>
+                          </label>
+                        </div>
+                      </fieldset>
+
+                      <fieldset className="segmented-fieldset">
+                        <legend className="fieldset-legend">
+                          {t.tuning.presetLegend}
+                        </legend>
+                        <div className="segmented-grid">
+                          <label
+                            htmlFor={presetNatId}
+                            className={`seg-option ${
+                              activePreset === "natural" ? "is-selected" : ""
+                            }`}
+                          >
+                            <input
+                              id={presetNatId}
+                              type="radio"
+                              name="nc_preset"
+                              className="visually-hidden"
+                              checked={activePreset === "natural"}
+                              onChange={() =>
+                                void handleParamChange(
+                                  24,
+                                  0.0,
+                                  gainDb,
+                                  vadGateEnabled,
+                                  vadThreshDb,
+                                  hpfEnabled,
+                                  agcEnabled,
+                                  aecEnabled
+                                )
+                              }
+                            />
+                            <span>{t.tuning.presetNatural}</span>
+                          </label>
+                          <label
+                            htmlFor={presetBalId}
+                            className={`seg-option ${
+                              activePreset === "balanced" ? "is-selected" : ""
+                            }`}
+                          >
+                            <input
+                              id={presetBalId}
+                              type="radio"
+                              name="nc_preset"
+                              className="visually-hidden"
+                              checked={activePreset === "balanced"}
+                              onChange={() =>
+                                void handleParamChange(
+                                  65,
+                                  0.0,
+                                  gainDb,
+                                  vadGateEnabled,
+                                  vadThreshDb,
+                                  hpfEnabled,
+                                  agcEnabled,
+                                  aecEnabled
+                                )
+                              }
+                            />
+                            <span>{t.tuning.presetBalanced}</span>
+                          </label>
+                          <label
+                            htmlFor={presetMaxId}
+                            className={`seg-option ${
+                              activePreset === "max" ? "is-selected" : ""
+                            }`}
+                          >
+                            <input
+                              id={presetMaxId}
+                              type="radio"
+                              name="nc_preset"
+                              className="visually-hidden"
+                              checked={activePreset === "max"}
+                              onChange={() =>
+                                void handleParamChange(
+                                  100,
+                                  0.015,
+                                  gainDb,
+                                  vadGateEnabled,
+                                  vadThreshDb,
+                                  hpfEnabled,
+                                  agcEnabled,
+                                  aecEnabled
+                                )
+                              }
+                            />
+                            <span>{t.tuning.presetMax}</span>
+                          </label>
+                        </div>
+                      </fieldset>
+                    </div>
+
+                    <div className="sheet-cell sheet-sliders-cell">
+                      <div className="slider-row">
+                        <div className="slider-top">
+                          <label htmlFor={attenSliderId}>
+                            {t.tuning.attenLabel}
+                          </label>
+                          <span className="slider-val">{attenValueText}</span>
+                        </div>
+                        <input
+                          id={attenSliderId}
+                          name="atten_lim_db"
+                          type="range"
+                          className="range-control"
+                          min={10}
+                          max={100}
+                          step={1}
+                          value={attenDb}
+                          aria-valuetext={attenValueText}
+                          style={sliderCssVars(attenDb, 10, 100)}
+                          onChange={(e) =>
+                            void handleParamChange(
+                              Number(e.target.value),
+                              pfBeta,
+                              gainDb,
+                              vadGateEnabled,
+                              vadThreshDb,
+                              hpfEnabled,
+                              agcEnabled,
+                              aecEnabled
+                            )
+                          }
+                        />
+                      </div>
+
+                      <div className="slider-row">
+                        <div className="slider-top">
+                          <label htmlFor={gainSliderId}>
+                            {t.tuning.inputGainLabel}
+                          </label>
+                          <span className="slider-val">{gainValueText}</span>
+                        </div>
+                        <input
+                          id={gainSliderId}
+                          name="input_gain_db"
+                          type="range"
+                          className="range-control"
+                          min={-12}
+                          max={12}
+                          step={0.5}
+                          value={gainDb}
+                          aria-valuetext={gainValueText}
+                          style={sliderCssVars(gainDb, -12, 12)}
+                          onChange={(e) =>
+                            void handleParamChange(
+                              attenDb,
+                              pfBeta,
+                              Number(e.target.value),
+                              vadGateEnabled,
+                              vadThreshDb,
+                              hpfEnabled,
+                              agcEnabled,
+                              aecEnabled
+                            )
+                          }
+                        />
+                      </div>
+                    </div>
+
+                    <div className="sheet-cell">
+                      <div className="dsp-toggle-row">
+                        <div className="dsp-toggle-copy">
+                          <div className="vad-title-group">
+                            <label htmlFor={hpfSwitchId} className="vad-title">
+                              {t.tuning.hpfTitle}
+                            </label>
+                          </div>
+                          <span id={hpfHintId} className="field-hint">
+                            {t.tuning.hpfHint}
+                          </span>
+                        </div>
+                        <input
+                          id={hpfSwitchId}
+                          name="hpf_enabled"
+                          type="checkbox"
+                          role={supportsNativeSwitch ? undefined : "switch"}
+                          className="nc-toggle compact"
+                          checked={hpfEnabled}
+                          aria-describedby={hpfHintId}
+                          onChange={(e) =>
+                            void handleParamChange(
+                              attenDb,
+                              pfBeta,
+                              gainDb,
+                              vadGateEnabled,
+                              vadThreshDb,
+                              e.currentTarget.checked,
+                              agcEnabled,
+                              aecEnabled
+                            )
+                          }
+                          {...({ switch: "" } as Record<string, string>)}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="sheet-cell">
+                      <div className="dsp-toggle-row">
+                        <div className="dsp-toggle-copy">
+                          <div className="vad-title-group">
+                            <label htmlFor={agcSwitchId} className="vad-title">
+                              {t.tuning.agcTitle}
+                            </label>
+                            {agcEnabled && <AgcLiveBadge />}
+                          </div>
+                          <span id={agcHintId} className="field-hint">
+                            {t.tuning.agcHint}
+                          </span>
+                        </div>
+                        <input
+                          id={agcSwitchId}
+                          name="agc_enabled"
+                          type="checkbox"
+                          role={supportsNativeSwitch ? undefined : "switch"}
+                          className="nc-toggle compact"
+                          checked={agcEnabled}
+                          aria-describedby={agcHintId}
+                          onChange={(e) =>
+                            void handleParamChange(
+                              attenDb,
+                              pfBeta,
+                              gainDb,
+                              vadGateEnabled,
+                              vadThreshDb,
+                              hpfEnabled,
+                              e.currentTarget.checked,
+                              aecEnabled
+                            )
+                          }
+                          {...({ switch: "" } as Record<string, string>)}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="sheet-cell">
+                      <div className="dsp-toggle-row">
+                        <div className="dsp-toggle-copy">
+                          <div className="vad-title-group">
+                            <label htmlFor={aecSwitchId} className="vad-title">
+                              {t.tuning.aecTitle}
+                            </label>
+                            {aecEnabled && (
+                              <AecLiveBadge
+                                liveMonitorEnabled={liveMonitorEnabled}
+                                t={t}
+                              />
+                            )}
+                          </div>
+                          <span id={aecHintId} className="field-hint">
+                            {t.tuning.aecHint}
+                          </span>
+                        </div>
+                        <input
+                          id={aecSwitchId}
+                          name="aec_enabled"
+                          type="checkbox"
+                          role={supportsNativeSwitch ? undefined : "switch"}
+                          className="nc-toggle compact"
+                          checked={aecEnabled}
+                          aria-describedby={aecHintId}
+                          onChange={(e) =>
+                            void handleParamChange(
+                              attenDb,
+                              pfBeta,
+                              gainDb,
+                              vadGateEnabled,
+                              vadThreshDb,
+                              hpfEnabled,
+                              agcEnabled,
+                              e.currentTarget.checked
+                            )
+                          }
+                          {...({ switch: "" } as Record<string, string>)}
+                        />
+                      </div>
+
+                      {aecEnabled && (
+                        <div className="sheet-field sheet-sub-field">
+                          <label
+                            htmlFor={aecRefSelectId}
+                            className="sheet-field-label"
+                          >
+                            {t.tuning.aecSpeakerLabel}
+                          </label>
+                          <select
+                            id={aecRefSelectId}
+                            name="aec_reference_device"
+                            className="brand-select"
+                            value={config?.aec_reference_device ?? ""}
+                            aria-describedby={isMac ? aecRefHintId : undefined}
+                            onChange={(e) =>
+                              void handleAecReferenceChange(
+                                e.target.value || null
+                              )
+                            }
+                          >
+                            <option value="">
+                              {t.tuning.aecDefaultSpeakerOption}
+                            </option>
+                            {configuredAecRefMissing &&
+                              config?.aec_reference_device && (
+                                <option value={config.aec_reference_device}>
+                                  {config.aec_reference_device}{" "}
+                                  {t.routing.disconnectedSuffix}
+                                </option>
+                              )}
+                            {physicalOutputs.map((d) => (
+                              <option key={d.name} value={d.name}>
+                                {d.is_default
+                                  ? `${d.name}${t.routing.defaultSuffix}`
+                                  : d.name}
+                              </option>
+                            ))}
+                          </select>
+                          {isMac && (
+                            <span id={aecRefHintId} className="field-hint">
+                              {t.tuning.aecMacPermissionHint}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="sheet-cell sheet-vad-cell">
+                      <div className="dsp-toggle-row">
+                        <div className="dsp-toggle-copy">
+                          <div className="vad-title-group">
+                            <label htmlFor={vadSwitchId} className="vad-title">
+                              {t.tuning.vadTitle}
+                            </label>
+                            <VadLiveBadge
+                              vadGateEnabled={vadGateEnabled}
+                              ncEnabled={ncEnabled}
+                              t={t}
+                            />
+                          </div>
+                        </div>
+                        <input
+                          id={vadSwitchId}
+                          name="vad_gate_enabled"
+                          type="checkbox"
+                          role={supportsNativeSwitch ? undefined : "switch"}
+                          className="nc-toggle compact"
+                          checked={vadGateEnabled}
+                          onChange={(e) =>
+                            void handleParamChange(
+                              attenDb,
+                              pfBeta,
+                              gainDb,
+                              e.currentTarget.checked,
+                              vadThreshDb,
+                              hpfEnabled,
+                              agcEnabled,
+                              aecEnabled
+                            )
+                          }
+                          {...({ switch: "" } as Record<string, string>)}
+                        />
+                      </div>
+
+                      <div className="slider-row">
+                        <div className="slider-top">
+                          <label htmlFor={vadSliderId}>
+                            {t.tuning.vadSliderLabel}
+                          </label>
+                          <span className="slider-val">{vadValueText}</span>
+                        </div>
+                        <span id={vadHintId} className="field-hint">
+                          {t.tuning.vadSliderHint}
+                        </span>
+                        <input
+                          id={vadSliderId}
+                          name="vad_threshold_db"
+                          type="range"
+                          className="range-control"
+                          min={-15}
+                          max={8}
+                          step={0.5}
+                          value={vadThreshDb}
+                          disabled={!vadGateEnabled}
+                          aria-valuetext={vadValueText}
+                          aria-describedby={vadHintId}
+                          style={sliderCssVars(vadThreshDb, -15, 8)}
+                          onChange={(e) =>
+                            void handleParamChange(
+                              attenDb,
+                              pfBeta,
+                              gainDb,
+                              vadGateEnabled,
+                              Number(e.target.value),
+                              hpfEnabled,
+                              agcEnabled,
+                              aecEnabled
+                            )
+                          }
+                        />
+                      </div>
+                    </div>
+
+                    <div className="sheet-cell sheet-vad-cell">
+                      <div className="dsp-toggle-row">
+                        <div className="dsp-toggle-copy">
+                          <div className="vad-title-group">
+                            <label
+                              htmlFor={voiceGateSwitchId}
+                              className="vad-title"
+                            >
+                              {t.tuning.voiceGateTitle}
+                            </label>
+                            <VoiceGateLiveBadge
+                              voiceGateEnabled={voiceGateEnabled}
+                              hasVoiceProfile={hasVoiceProfile}
+                              ncEnabled={ncEnabled}
+                              t={t}
+                            />
+                          </div>
+                          <span id={voiceGateHintId} className="field-hint">
+                            {t.tuning.voiceGateHint}
+                          </span>
+                        </div>
+                        <input
+                          id={voiceGateSwitchId}
+                          name="voice_gate_enabled"
+                          type="checkbox"
+                          role={supportsNativeSwitch ? undefined : "switch"}
+                          className="nc-toggle compact"
+                          checked={voiceGateEnabled}
+                          aria-describedby={voiceGateHintId}
+                          onChange={(e) =>
+                            void handleVoiceGateChange(
+                              e.currentTarget.checked,
+                              voiceGateThresh
+                            )
+                          }
+                          {...({ switch: "" } as Record<string, string>)}
+                        />
+                      </div>
+
+                      {(voiceGateEnabled || hasVoiceProfile) && (
+                        <div className="sheet-voice-enroll">
+                          {hasVoiceProfile ? (
+                            <div className="voice-enroll-registered">
+                              <div className="voice-enroll-status">
+                                <CheckCircle2
+                                  size={13}
+                                  className="voice-enroll-check"
+                                  aria-hidden="true"
+                                />
+                                <span role="status">
+                                  {t.tuning.voiceEnrolledStatus}
+                                </span>
+                              </div>
+                              <button
+                                type="button"
+                                className="sheet-btn"
+                                onClick={() => void handleResetVoiceProfile()}
+                              >
+                                <RefreshCw size={12} aria-hidden="true" />
+                                <span>{t.tuning.voiceRelearnBtn}</span>
+                              </button>
+                            </div>
+                          ) : (
+                            <VoiceAutoLearnProgress
+                              progressId={voiceEnrollProgressId}
+                              t={t}
+                            />
+                          )}
+                        </div>
+                      )}
+
+                      {hasVoiceProfile && (
+                        <div className="slider-row">
+                          <div className="slider-top">
+                            <label htmlFor={voiceGateSliderId}>
+                              {t.tuning.voiceStrictnessLabel}
+                            </label>
+                            <span className="slider-val">
+                              {voiceGateValueText}
+                            </span>
+                          </div>
+                          <span
+                            id={voiceGateSliderHintId}
+                            className="field-hint"
+                          >
+                            {t.tuning.voiceStrictnessHint}
+                          </span>
+                          <input
+                            id={voiceGateSliderId}
+                            name="voice_gate_threshold"
+                            type="range"
+                            className="range-control"
+                            min={0.16}
+                            max={0.4}
+                            step={0.01}
+                            value={voiceGateThresh}
+                            disabled={!voiceGateEnabled}
+                            aria-valuetext={voiceGateValueText}
+                            aria-describedby={voiceGateSliderHintId}
+                            style={sliderCssVars(voiceGateThresh, 0.16, 0.4)}
+                            onChange={(e) =>
+                              void handleVoiceGateChange(
+                                voiceGateEnabled,
+                                Number(e.target.value)
+                              )
+                            }
+                          />
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="sheet-cell sheet-reset-cell">
+                      <button
+                        type="button"
+                        className="sheet-btn"
+                        disabled={!isTuningModified}
+                        onClick={() => void handleResetTuningDefaults()}
+                      >
+                        <RotateCcw size={12} aria-hidden="true" />
+                        <span>
+                          {isTuningModified
+                            ? t.tuning.resetDefaultsBtn
+                            : t.tuning.alreadyDefaultBtn}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                </details>
+
+                {/* Secondary Disclosure: Discord-Style Real-Time Mic Test */}
+                <details className="sheet-disclosure">
+                  <summary className="sheet-disclosure-summary">
+                    <ChevronRight
+                      size={14}
+                      className="sheet-disclosure-chevron"
+                      aria-hidden="true"
+                    />
+                    <span className="sheet-heading">
+                      {t.micTest.sectionTitle}
+                    </span>
+                    {liveMonitorEnabled && (
+                      <span className="sheet-disclosure-meta is-active">
+                        {t.micTest.testingBadge}
+                      </span>
+                    )}
+                  </summary>
+                  <div className="sheet-disclosure-body">
+                    <div className="sheet-cell mic-test-cell">
+                      {/* Row 1: Transport Button + Level Meter */}
+                      <div className="mic-test-bar-row">
+                        <button
+                          type="button"
+                          className={`mic-test-btn ${
+                            liveMonitorEnabled ? "is-active" : ""
+                          }`}
+                          aria-pressed={liveMonitorEnabled}
+                          aria-label={
+                            liveMonitorEnabled
+                              ? t.micTest.stopAria
+                              : t.micTest.startAria
+                          }
+                          onClick={() => void handleToggleLiveMonitor()}
+                        >
+                          {liveMonitorEnabled ? (
+                            <Square
+                              size={13}
+                              fill="currentColor"
+                              aria-hidden="true"
+                            />
+                          ) : (
+                            <Play
+                              size={14}
+                              fill="currentColor"
+                              aria-hidden="true"
+                            />
+                          )}
+                        </button>
+                        <label htmlFor={monMeterId} className="visually-hidden">
+                          {t.micTest.meterLabel}
+                        </label>
+                        <MicTestLiveMeter
+                          monMeterId={monMeterId}
+                          liveMonitorEnabled={liveMonitorEnabled}
+                          t={t}
+                        />
+                      </div>
+
+                      {/* Row 2: Instant Denoised / Raw Audio A/B Toggle */}
+                      <fieldset className="segmented-fieldset mic-test-mode">
+                        <legend className="visually-hidden">
+                          {t.micTest.modeLegend}
+                        </legend>
+                        <div className="segmented-grid">
+                          <label
+                            htmlFor={monCleanId}
+                            className={`seg-option ${
+                              monitorClean ? "is-selected" : ""
+                            }`}
+                          >
+                            <input
+                              id={monCleanId}
+                              type="radio"
+                              name="mic_test_mode"
+                              className="visually-hidden"
+                              checked={monitorClean}
+                              onChange={() => void handleMonitorModeChange(true)}
+                            />
+                            <span>{t.micTest.modeDenoised}</span>
+                          </label>
+                          <label
+                            htmlFor={monRawId}
+                            className={`seg-option ${
+                              !monitorClean ? "is-selected" : ""
+                            }`}
+                          >
+                            <input
+                              id={monRawId}
+                              type="radio"
+                              name="mic_test_mode"
+                              className="visually-hidden"
+                              checked={!monitorClean}
+                              onChange={() =>
+                                void handleMonitorModeChange(false)
+                              }
+                            />
+                            <span>{t.micTest.modeRaw}</span>
+                          </label>
+                        </div>
+                      </fieldset>
+
+                      {/* Row 3: Compact Inline Output Volume Gauge */}
+                      <div className="inline-volume-row">
+                        <label
+                          htmlFor={monVolSliderId}
+                          className="inline-vol-icon"
+                        >
+                          {monVolPct === 0 ? (
+                            <VolumeX size={15} aria-hidden="true" />
+                          ) : (
+                            <Volume2 size={15} aria-hidden="true" />
+                          )}
+                          <span className="visually-hidden">
+                            {t.micTest.volumeLabel}
+                          </span>
+                        </label>
+                        <input
+                          id={monVolSliderId}
+                          name="monitor_volume"
+                          type="range"
+                          className="range-control inline-range"
+                          min={0}
+                          max={100}
+                          step={1}
+                          value={monVolPct}
+                          aria-valuetext={`${monVolPct}%`}
+                          style={sliderCssVars(monVolPct, 0, 100)}
+                          onChange={(e) =>
+                            void handleMonitorVolumeChange(
+                              Number(e.target.value)
+                            )
+                          }
+                        />
+                        <span className="inline-vol-val" aria-hidden="true">
+                          {monVolPct}%
+                        </span>
+                      </div>
+
+                      {/* Row 4: Full-Width Speaker / Headphone Dropdown */}
+                      <div className="sheet-field">
+                        <label
+                          htmlFor={monSelectId}
+                          className="sheet-field-label"
+                        >
+                          {t.micTest.speakerLabel}
+                        </label>
+                        <select
+                          id={monSelectId}
+                          name="monitor_device"
+                          className="brand-select"
+                          value={config?.monitor_device ?? ""}
+                          onChange={(e) =>
+                            void handleDeviceChange(
+                              config?.input_device ?? null,
+                              config?.output_device ?? null,
+                              e.target.value || null
+                            )
+                          }
+                        >
+                          <option value="">
+                            {t.micTest.defaultSpeakerOption}
+                          </option>
+                          {configuredMonitorMissing &&
+                            config?.monitor_device && (
+                              <option value={config.monitor_device}>
+                                {config.monitor_device}{" "}
+                                {t.routing.disconnectedSuffix}
+                              </option>
+                            )}
+                          {physicalOutputs.map((d) => (
+                            <option key={d.name} value={d.name}>
+                              {d.is_default
+                                ? `${d.name}${t.routing.defaultSuffix}`
+                                : d.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+
+                    {aiReady && (
+                      <AiSoundDiagnosisBox
+                        streamRunning={telemetry?.stream_running ?? false}
+                        currentParams={{
+                          input_gain_db: gainDb,
+                          atten_lim_db: attenDb,
+                          hpf_enabled: hpfEnabled,
+                          agc_enabled: agcEnabled,
+                          vad_gate_enabled: vadGateEnabled,
+                          vad_threshold_db: vadThreshDb,
+                        }}
+                        t={t}
+                        onApplyRecommended={async (rec) => {
+                          await handleParamChange(
+                            rec.atten_lim_db,
+                            rec.atten_lim_db >= 99 ? 0.015 : 0.0,
+                            rec.input_gain_db,
+                            rec.vad_gate_enabled,
+                            rec.vad_threshold_db,
+                            rec.hpf_enabled,
+                            rec.agc_enabled,
+                            aecEnabled
+                          );
+                        }}
+                      />
+                    )}
+                  </div>
+                </details>
+              </div>
+            </div>
+
+            {aiReady && aiCfg && (
+              <div
+                ref={aiPanelRef}
+                role="tabpanel"
+                aria-labelledby={aiTabId}
+                {...(effectiveMainTab !== "ai"
+                  ? ({ hidden: "until-found" } as Record<string, string>)
+                  : {})}
+              >
+                <AiAssistTab
+                  ai={aiCfg}
+                  streamRunning={telemetry?.stream_running ?? false}
+                  dictRecording={dictRecording}
+                  dictProcessing={dictProcessing}
+                  dictMutedVirtual={dictMutedVirtual}
+                  replayProcessing={replayProcessing}
+                  shortcutLabel={
+                    config?.shortcut_toggle_dictation
+                      ? formatShortcutLabel(
+                          config.shortcut_toggle_dictation,
+                          isMac,
+                          t.settings.unassigned,
+                          true
+                        )
+                      : null
+                  }
+                  replayShortcutLabel={
+                    config?.shortcut_summarize_replay
+                      ? formatShortcutLabel(
+                          config.shortcut_summarize_replay,
+                          isMac,
+                          t.settings.unassigned,
+                          true
+                        )
+                      : null
+                  }
+                  t={t}
+                  onConfigUpdated={setConfig}
+                  onOpenAiSettings={openAiSettingsModal}
+                  onOpenShortcutsSettings={openShortcutSettingsFor}
+                />
+              </div>
+            )}
+          </div>
+        </main>
+
+        <footer className="sheet-footer">
+          <span>{t.footer.closeRunsInBackground}</span>
+          <button
+            type="button"
+            className="sheet-btn"
+            onClick={() => void handleQuit()}
+          >
+            {t.footer.quitBtn}
+          </button>
+        </footer>
       </div>
 
       {/* Native Modal Settings Dialog (<dialog> with light-dismiss & top-layer transitions) */}
@@ -3138,665 +3369,663 @@ export function App() {
                   </details>
                 );
               })}
+
+              <div className="settings-group-card">
+                <button
+                  type="button"
+                  className="settings-cell settings-nav-row"
+                  onClick={() => void handleOpenReleasesPage()}
+                  aria-label={t.settings.openGithubReleasesAria}
+                >
+                  <span>{t.settings.githubReleasesBtn}</span>
+                  <ExternalLink
+                    size={13}
+                    className="settings-nav-chevron"
+                    aria-hidden="true"
+                  />
+                </button>
+              </div>
             </div>
           ) : settingsView === "ai_settings" && aiCfg ? (
             <AiSettingsPanel
               ai={aiCfg}
               keyStatus={aiKeyStatus}
               t={t}
+              focusVocab={focusAiVocab}
               onConfigUpdated={setConfig}
               onKeyStatusUpdated={setAiKeyStatus}
             />
           ) : (
             <div className="settings-dialog-body">
-            <div className="settings-group">
-              <span className="settings-group-label">
-                {t.settings.generalGroup}
-              </span>
-
-              <fieldset className="segmented-fieldset">
-                <legend className="fieldset-legend">
-                  {t.settings.languageLegend}
-                </legend>
-                <div className="segmented-grid">
-                  <label
-                    htmlFor={langAutoId}
-                    className={`seg-option ${
-                      languagePref === "auto" ? "is-selected" : ""
-                    }`}
-                  >
-                    <input
-                      ref={
-                        languagePref === "auto" ? activeLangInputRef : undefined
-                      }
-                      id={langAutoId}
-                      type="radio"
-                      name="app_language"
-                      className="visually-hidden"
-                      checked={languagePref === "auto"}
-                      onChange={() => void handleLanguageChange("auto")}
-                    />
-                    <span>{t.settings.languageAuto}</span>
-                  </label>
-                  <label
-                    htmlFor={langJaId}
-                    className={`seg-option ${
-                      languagePref === "ja" ? "is-selected" : ""
-                    }`}
-                  >
-                    <input
-                      ref={
-                        languagePref === "ja" ? activeLangInputRef : undefined
-                      }
-                      id={langJaId}
-                      type="radio"
-                      name="app_language"
-                      className="visually-hidden"
-                      checked={languagePref === "ja"}
-                      onChange={() => void handleLanguageChange("ja")}
-                    />
-                    <span lang="ja">日本語</span>
-                  </label>
-                  <label
-                    htmlFor={langEnId}
-                    className={`seg-option ${
-                      languagePref === "en" ? "is-selected" : ""
-                    }`}
-                  >
-                    <input
-                      ref={
-                        languagePref === "en" ? activeLangInputRef : undefined
-                      }
-                      id={langEnId}
-                      type="radio"
-                      name="app_language"
-                      className="visually-hidden"
-                      checked={languagePref === "en"}
-                      onChange={() => void handleLanguageChange("en")}
-                    />
-                    <span lang="en">English</span>
-                  </label>
-                </div>
-              </fieldset>
-
-              <div className="settings-toggle-row">
-                <div className="settings-toggle-copy">
-                  <label
-                    htmlFor={autostartSwitchId}
-                    className="settings-toggle-title"
-                  >
-                    {t.settings.autostartTitle}
-                  </label>
-                </div>
-                <input
-                  ref={autostartInputRef}
-                  id={autostartSwitchId}
-                  name="autostart_enabled"
-                  type="checkbox"
-                  role={supportsNativeSwitch ? undefined : "switch"}
-                  className="nc-toggle compact"
-                  checked={autostartEnabled}
-                  disabled={autostartBusy}
-                  onChange={(e) =>
-                    void handleToggleAutostart(e.currentTarget.checked)
-                  }
-                  {...({ switch: "" } as Record<string, string>)}
-                />
-              </div>
-              {autostartError && (
-                <div className="error-banner" role="alert">
-                  {autostartError}
-                </div>
-              )}
-
-              {/* Single-row Opt-in AI Assist Entry */}
-              <div className="settings-toggle-row ai-entry-row">
-                <div className="settings-toggle-copy">
-                  <span className="settings-toggle-title ai-entry-title">
-                    <Sparkles size={13} aria-hidden="true" />
-                    <span>{t.settings.ai.entryTitle}</span>
-                  </span>
-                  <span
-                    className={`field-hint ${aiReady ? "ai-status-ready" : ""}`}
-                  >
-                    {!aiCfg?.enabled
-                      ? t.settings.ai.statusOff
-                      : aiHasKeyOrCustom
-                      ? t.settings.ai.statusReady(aiProviderLabel)
-                      : t.settings.ai.statusNeedsKey(aiProviderLabel)}
-                  </span>
-                </div>
-                <button
-                  ref={aiSettingsTriggerRef}
-                  type="button"
-                  className="shortcut-record-btn"
-                  onClick={openAiSettingsView}
-                >
-                  <span>{t.settings.ai.openBtn}</span>
-                  <span className="visually-hidden">
-                    {" "}
-                    ({t.settings.ai.entryTitle})
-                  </span>
-                  <ArrowRight size={12} aria-hidden="true" />
-                </button>
-              </div>
-            </div>
-
-            <div className="settings-group">
-              <span className="settings-group-label">
-                {t.settings.shortcutsGroup}
-              </span>
-
-              <div className="shortcut-row">
-                <div className="shortcut-copy">
-                  <span className="shortcut-title">
-                    {t.settings.shortcutToggleNc}
-                  </span>
-                  <kbd
-                    className={`shortcut-kbd ${
-                      config?.shortcut_toggle_nc ? "" : "is-empty"
-                    }`}
-                  >
-                    {formatShortcutLabel(
-                      config?.shortcut_toggle_nc,
-                      isMac,
-                      t.settings.unassigned
-                    )}
-                  </kbd>
-                </div>
-                <div className="shortcut-actions">
-                  <button
-                    type="button"
-                    className={`shortcut-record-btn ${
-                      recordingAction === "toggle_nc" ? "is-recording" : ""
-                    }`}
-                    aria-pressed={recordingAction === "toggle_nc"}
-                    onClick={() => void startShortcutRecording("toggle_nc")}
-                  >
-                    <Keyboard size={12} aria-hidden="true" />
-                    <span>
-                      {recordingAction === "toggle_nc"
-                        ? t.settings.recordingPrompt
-                        : t.settings.recordBtn}
-                    </span>
-                    <span className="visually-hidden">
-                      {t.settings.recordNcContext}
-                    </span>
-                  </button>
-                  {config?.shortcut_toggle_nc && (
-                    <button
-                      type="button"
-                      className="icon-btn shortcut-clear-btn"
-                      onClick={() => void handleClearShortcut("toggle_nc")}
-                      aria-label={t.settings.clearNcAria}
-                    >
-                      <X size={12} aria-hidden="true" />
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              <div className="shortcut-row">
-                <div className="shortcut-copy">
-                  <span className="shortcut-title">
-                    {t.settings.shortcutToggleMute}
-                  </span>
-                  <kbd
-                    className={`shortcut-kbd ${
-                      config?.shortcut_toggle_mute ? "" : "is-empty"
-                    }`}
-                  >
-                    {formatShortcutLabel(
-                      config?.shortcut_toggle_mute,
-                      isMac,
-                      t.settings.unassigned
-                    )}
-                  </kbd>
-                </div>
-                <div className="shortcut-actions">
-                  <button
-                    type="button"
-                    className={`shortcut-record-btn ${
-                      recordingAction === "toggle_mute" ? "is-recording" : ""
-                    }`}
-                    aria-pressed={recordingAction === "toggle_mute"}
-                    onClick={() => void startShortcutRecording("toggle_mute")}
-                  >
-                    <Keyboard size={12} aria-hidden="true" />
-                    <span>
-                      {recordingAction === "toggle_mute"
-                        ? t.settings.recordingPrompt
-                        : t.settings.recordBtn}
-                    </span>
-                    <span className="visually-hidden">
-                      {t.settings.recordMuteContext}
-                    </span>
-                  </button>
-                  {config?.shortcut_toggle_mute && (
-                    <button
-                      type="button"
-                      className="icon-btn shortcut-clear-btn"
-                      onClick={() => void handleClearShortcut("toggle_mute")}
-                      aria-label={t.settings.clearMuteAria}
-                    >
-                      <X size={12} aria-hidden="true" />
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              {aiCfg?.enabled && (
-                <>
-                  <div className="shortcut-row">
-                    <div className="shortcut-copy">
-                      <span className="shortcut-title">
-                        {t.settings.shortcutToggleDictation}
-                      </span>
-                      <kbd
-                        className={`shortcut-kbd ${
-                          config?.shortcut_toggle_dictation ? "" : "is-empty"
-                        }`}
-                      >
-                        {formatShortcutLabel(
-                          config?.shortcut_toggle_dictation,
-                          isMac,
-                          t.settings.unassigned
-                        )}
-                      </kbd>
-                    </div>
-                    <div className="shortcut-actions">
-                      <button
-                        type="button"
-                        className={`shortcut-record-btn ${
-                          recordingAction === "toggle_dictation"
-                            ? "is-recording"
-                            : ""
-                        }`}
-                        aria-pressed={recordingAction === "toggle_dictation"}
-                        onClick={() =>
-                          void startShortcutRecording("toggle_dictation")
-                        }
-                      >
-                        <Keyboard size={12} aria-hidden="true" />
-                        <span>
-                          {recordingAction === "toggle_dictation"
-                            ? t.settings.recordingPrompt
-                            : t.settings.recordBtn}
-                        </span>
-                        <span className="visually-hidden">
-                          {t.settings.recordDictationContext}
-                        </span>
-                      </button>
-                      {config?.shortcut_toggle_dictation && (
-                        <button
-                          type="button"
-                          className="icon-btn shortcut-clear-btn"
-                          onClick={() =>
-                            void handleClearShortcut("toggle_dictation")
-                          }
-                          aria-label={t.settings.clearDictationAria}
-                        >
-                          <X size={12} aria-hidden="true" />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="shortcut-row">
-                    <div className="shortcut-copy">
-                      <span className="shortcut-title">
-                        {t.settings.shortcutCancelDictation}
-                      </span>
-                      <kbd
-                        className={`shortcut-kbd ${
-                          config?.shortcut_cancel_dictation ? "" : "is-empty"
-                        }`}
-                      >
-                        {formatShortcutLabel(
-                          config?.shortcut_cancel_dictation,
-                          isMac,
-                          t.settings.unassigned
-                        )}
-                      </kbd>
-                    </div>
-                    <div className="shortcut-actions">
-                      <button
-                        type="button"
-                        className={`shortcut-record-btn ${
-                          recordingAction === "cancel_dictation"
-                            ? "is-recording"
-                            : ""
-                        }`}
-                        aria-pressed={recordingAction === "cancel_dictation"}
-                        onClick={() =>
-                          void startShortcutRecording("cancel_dictation")
-                        }
-                      >
-                        <Keyboard size={12} aria-hidden="true" />
-                        <span>
-                          {recordingAction === "cancel_dictation"
-                            ? t.settings.recordingPrompt
-                            : t.settings.recordBtn}
-                        </span>
-                        <span className="visually-hidden">
-                          {t.settings.recordCancelDictContext}
-                        </span>
-                      </button>
-                      {config?.shortcut_cancel_dictation && (
-                        <button
-                          type="button"
-                          className="icon-btn shortcut-clear-btn"
-                          onClick={() =>
-                            void handleClearShortcut("cancel_dictation")
-                          }
-                          aria-label={t.settings.clearCancelDictAria}
-                        >
-                          <X size={12} aria-hidden="true" />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="shortcut-row">
-                    <div className="shortcut-copy">
-                      <span className="shortcut-title">
-                        {t.settings.shortcutSummarizeReplay}
-                      </span>
-                      <kbd
-                        className={`shortcut-kbd ${
-                          config?.shortcut_summarize_replay ? "" : "is-empty"
-                        }`}
-                      >
-                        {formatShortcutLabel(
-                          config?.shortcut_summarize_replay,
-                          isMac,
-                          t.settings.unassigned
-                        )}
-                      </kbd>
-                    </div>
-                    <div className="shortcut-actions">
-                      <button
-                        type="button"
-                        className={`shortcut-record-btn ${
-                          recordingAction === "summarize_replay"
-                            ? "is-recording"
-                            : ""
-                        }`}
-                        aria-pressed={recordingAction === "summarize_replay"}
-                        onClick={() =>
-                          void startShortcutRecording("summarize_replay")
-                        }
-                      >
-                        <Keyboard size={12} aria-hidden="true" />
-                        <span>
-                          {recordingAction === "summarize_replay"
-                            ? t.settings.recordingPrompt
-                            : t.settings.recordBtn}
-                        </span>
-                        <span className="visually-hidden">
-                          {t.settings.recordSummarizeReplayContext}
-                        </span>
-                      </button>
-                      {config?.shortcut_summarize_replay && (
-                        <button
-                          type="button"
-                          className="icon-btn shortcut-clear-btn"
-                          onClick={() =>
-                            void handleClearShortcut("summarize_replay")
-                          }
-                          aria-label={t.settings.clearSummarizeReplayAria}
-                        >
-                          <X size={12} aria-hidden="true" />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                </>
-              )}
-
-              <div className="settings-toggle-row">
-                <div className="settings-toggle-copy">
-                  <label
-                    htmlFor={cueSoundSwitchId}
-                    className="settings-toggle-title"
-                  >
-                    {t.settings.shortcutSoundTitle}
-                  </label>
-                  <span id={cueSoundHintId} className="field-hint">
-                    {t.settings.shortcutSoundHint(isMac)}
-                  </span>
-                </div>
-                <input
-                  id={cueSoundSwitchId}
-                  name="shortcut_sound_enabled"
-                  type="checkbox"
-                  role={supportsNativeSwitch ? undefined : "switch"}
-                  className="nc-toggle compact"
-                  checked={shortcutSoundEnabled}
-                  aria-describedby={cueSoundHintId}
-                  onChange={(e) =>
-                    void handleToggleShortcutSound(e.currentTarget.checked)
-                  }
-                  {...({ switch: "" } as Record<string, string>)}
-                />
-              </div>
-
-              {shortcutError && (
-                <div className="error-banner" role="alert">
-                  {shortcutError}
-                </div>
-              )}
-            </div>
-
-            <div className="settings-group">
-              <span className="settings-group-label">
-                {t.settings.diagnosticsGroup}
-              </span>
-              <SettingsDiagGrid connState={connState} t={t} />
-              <button
-                type="button"
-                className="btn"
-                onClick={() => void handleCopyDiagnostics()}
+              {/* 1. General */}
+              <section
+                className="settings-section"
+                aria-labelledby={generalHeadingId}
               >
-                {diagCopied ? (
-                  <Check size={14} aria-hidden="true" />
-                ) : (
-                  <ClipboardCopy size={14} aria-hidden="true" />
-                )}
-                <span>
-                  {diagCopied
-                    ? t.settings.diagCopiedBtn
-                    : t.settings.diagCopyBtn}
-                </span>
-              </button>
-              {diagError && (
-                <div className="error-banner" role="alert">
-                  {diagError}
-                </div>
-              )}
-            </div>
-
-            <div className="settings-group">
-              <span className="settings-group-label">
-                {t.settings.updatesGroup}
-              </span>
-              <div className="update-card">
-                <div className="update-card-top">
-                  <div className="update-copy">
-                    <span className="update-title">
-                      {displayVersion ? `Shizuka v${displayVersion}` : "Shizuka"}
-                    </span>
-                    <span className="field-hint" role="status">
-                      {updateChecking
-                        ? t.settings.updateChecking
-                        : updateInfo?.available && updateInfo.latest_version
-                        ? t.settings.updateAvailable(
-                            updateInfo.latest_version,
-                            updateInfo.is_portable
-                          )
-                        : updateInfo
-                        ? t.settings.updateUpToDate
-                        : t.settings.updateCheckPrompt}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    className="shortcut-record-btn"
-                    disabled={updateChecking || updateInstalling}
-                    onClick={() => void handleCheckForUpdate(false)}
-                  >
-                    {updateChecking ? (
-                      <progress
-                        className="loading-spinner"
-                        aria-label={t.settings.updateCheckingSpinnerAria}
-                      />
-                    ) : (
-                      <RefreshCw size={12} aria-hidden="true" />
+                <h3 id={generalHeadingId} className="settings-section-heading">
+                  {t.settings.generalGroup}
+                </h3>
+                <div className="settings-group-card">
+                  <div className="settings-cell settings-cell-stack">
+                    <fieldset className="segmented-fieldset settings-cell-fieldset">
+                      <legend className="fieldset-legend settings-cell-legend">
+                        {t.settings.languageLegend}
+                      </legend>
+                      <div className="segmented-grid">
+                        <label
+                          htmlFor={langAutoId}
+                          className={`seg-option ${
+                            languagePref === "auto" ? "is-selected" : ""
+                          }`}
+                        >
+                          <input
+                            ref={
+                              languagePref === "auto"
+                                ? activeLangInputRef
+                                : undefined
+                            }
+                            id={langAutoId}
+                            type="radio"
+                            name="app_language"
+                            className="visually-hidden"
+                            checked={languagePref === "auto"}
+                            onChange={() => void handleLanguageChange("auto")}
+                          />
+                          <span>{t.settings.languageAuto}</span>
+                        </label>
+                        <label
+                          htmlFor={langJaId}
+                          className={`seg-option ${
+                            languagePref === "ja" ? "is-selected" : ""
+                          }`}
+                        >
+                          <input
+                            ref={
+                              languagePref === "ja"
+                                ? activeLangInputRef
+                                : undefined
+                            }
+                            id={langJaId}
+                            type="radio"
+                            name="app_language"
+                            className="visually-hidden"
+                            checked={languagePref === "ja"}
+                            onChange={() => void handleLanguageChange("ja")}
+                          />
+                          <span lang="ja">日本語</span>
+                        </label>
+                        <label
+                          htmlFor={langEnId}
+                          className={`seg-option ${
+                            languagePref === "en" ? "is-selected" : ""
+                          }`}
+                        >
+                          <input
+                            ref={
+                              languagePref === "en"
+                                ? activeLangInputRef
+                                : undefined
+                            }
+                            id={langEnId}
+                            type="radio"
+                            name="app_language"
+                            className="visually-hidden"
+                            checked={languagePref === "en"}
+                            onChange={() => void handleLanguageChange("en")}
+                          />
+                          <span lang="en">English</span>
+                        </label>
+                      </div>
+                    </fieldset>
+                    {languageError && (
+                      <div className="settings-inline-error" role="alert">
+                        <TriangleAlert size={12} aria-hidden="true" />
+                        <span>{languageError}</span>
+                      </div>
                     )}
-                    <span>{t.settings.updateCheckBtn}</span>
+                  </div>
+
+                  <div className="settings-cell settings-cell-stack">
+                    <div className="settings-cell-toggle">
+                      <div className="settings-toggle-copy">
+                        <label
+                          htmlFor={autostartSwitchId}
+                          className="settings-toggle-title"
+                        >
+                          {t.settings.autostartTitle}
+                        </label>
+                        <span id={autostartHintId} className="field-hint">
+                          {t.settings.autostartHint(isMac)}
+                        </span>
+                      </div>
+                      <input
+                        ref={autostartInputRef}
+                        id={autostartSwitchId}
+                        name="autostart_enabled"
+                        type="checkbox"
+                        role={supportsNativeSwitch ? undefined : "switch"}
+                        className="nc-toggle compact"
+                        checked={autostartEnabled}
+                        disabled={autostartBusy}
+                        aria-describedby={autostartHintId}
+                        onChange={(e) =>
+                          void handleToggleAutostart(e.currentTarget.checked)
+                        }
+                        {...({ switch: "" } as Record<string, string>)}
+                      />
+                    </div>
+                    {autostartError && (
+                      <div className="settings-inline-error" role="alert">
+                        <TriangleAlert size={12} aria-hidden="true" />
+                        <span>{autostartError}</span>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </section>
+
+              {/* 2. AI Assist Navigation Card */}
+              <section
+                className="settings-section"
+                aria-labelledby={aiSectionHeadingId}
+              >
+                <h3
+                  id={aiSectionHeadingId}
+                  className="settings-section-heading"
+                >
+                  {t.settings.ai.sectionGroup}
+                </h3>
+                <div className="settings-group-card">
+                  <button
+                    ref={aiSettingsTriggerRef}
+                    type="button"
+                    className="settings-nav-row settings-ai-nav-row"
+                    onClick={() => openAiSettingsView(false)}
+                  >
+                    <div className="settings-nav-copy">
+                      <span className="settings-nav-title-row">
+                        <Sparkles size={13} aria-hidden="true" />
+                        <span>{t.settings.ai.entryTitle}</span>
+                      </span>
+                      <span
+                        className={`settings-ai-status ${
+                          !aiCfg?.enabled
+                            ? ""
+                            : aiHasKeyOrCustom
+                            ? "is-ready"
+                            : "is-warning"
+                        }`}
+                      >
+                        {!aiCfg?.enabled ? (
+                          <>
+                            <span
+                              className="settings-status-dot"
+                              aria-hidden="true"
+                            />
+                            <span>{t.settings.ai.statusOff}</span>
+                          </>
+                        ) : aiHasKeyOrCustom ? (
+                          <>
+                            <span
+                              className="settings-status-dot is-ready"
+                              aria-hidden="true"
+                            />
+                            <span>
+                              {t.settings.ai.statusReady(aiProviderLabel)}
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            <TriangleAlert size={12} aria-hidden="true" />
+                            <span>
+                              {t.settings.ai.statusNeedsKey(aiProviderLabel)}
+                            </span>
+                          </>
+                        )}
+                      </span>
+                    </div>
+                    <ChevronRight
+                      size={14}
+                      className="settings-nav-chevron"
+                      aria-hidden="true"
+                    />
                   </button>
                 </div>
+              </section>
 
-                {updateInfo?.available && (
-                  <div className="update-action-box">
-                    {pendingUpdateItems.length > 0 && (
-                      <div className="update-notes-preview">
-                        <span className="update-notes-heading">
-                          {t.settings.whatsNewHeading(
-                            updateInfo.latest_version ?? ""
-                          )}
-                        </span>
-                        <ReleaseBulletList items={pendingUpdateItems} compact />
-                      </div>
-                    )}
+              {/* 3. Shortcuts */}
+              <section
+                className="settings-section"
+                aria-labelledby={shortcutsHeadingId}
+              >
+                <h3
+                  id={shortcutsHeadingId}
+                  className="settings-section-heading"
+                >
+                  {t.settings.shortcutsGroup}
+                </h3>
+                <div className="settings-group-card">
+                  {(
+                    [
+                      {
+                        action: "toggle_nc" as const,
+                        label: t.settings.shortcutToggleNc,
+                        accel: config?.shortcut_toggle_nc,
+                        clearAria: t.settings.clearNcAria,
+                        aiOnly: false,
+                      },
+                      {
+                        action: "toggle_mute" as const,
+                        label: t.settings.shortcutToggleMute,
+                        accel: config?.shortcut_toggle_mute,
+                        clearAria: t.settings.clearMuteAria,
+                        aiOnly: false,
+                      },
+                      ...(aiCfg?.enabled
+                        ? [
+                            {
+                              action: "toggle_dictation" as const,
+                              label: t.settings.shortcutToggleDictation,
+                              accel: config?.shortcut_toggle_dictation,
+                              clearAria: t.settings.clearDictationAria,
+                              aiOnly: true,
+                              isFirstAi: true,
+                            },
+                            {
+                              action: "cancel_dictation" as const,
+                              label: t.settings.shortcutCancelDictation,
+                              accel: config?.shortcut_cancel_dictation,
+                              clearAria: t.settings.clearCancelDictAria,
+                              aiOnly: true,
+                            },
+                            {
+                              action: "summarize_replay" as const,
+                              label: t.settings.shortcutSummarizeReplay,
+                              accel: config?.shortcut_summarize_replay,
+                              clearAria: t.settings.clearSummarizeReplayAria,
+                              aiOnly: true,
+                            },
+                          ]
+                        : []),
+                    ] as Array<{
+                      action: ShortcutAction;
+                      label: string;
+                      accel: string | null | undefined;
+                      clearAria: string;
+                      aiOnly: boolean;
+                      isFirstAi?: boolean;
+                    }>
+                  ).map((item) => {
+                    const isRecording = recordingAction === item.action;
+                    const isAssigned = Boolean(item.accel);
+                    const rowTitleId = `${uid}-sc-title-${item.action}`;
+                    const keycapId = `${uid}-sc-key-${item.action}`;
 
-                    {updateInstalling && (
-                      <div className="update-progress-wrap">
-                        <div className="slider-top">
-                          <label htmlFor={updateProgressId}>
-                            {updateProgress.phase === "installing"
-                              ? t.settings.updateInstallingProgress
-                              : t.settings.updateDownloadingProgress}
-                          </label>
-                          {updateProgress.total_bytes &&
-                            updateProgress.total_bytes > 0 && (
-                              <span className="slider-val">
-                                {Math.min(
-                                  100,
-                                  Math.round(
-                                    (updateProgress.downloaded_bytes /
-                                      updateProgress.total_bytes) *
-                                      100
-                                  )
-                                )}
-                                %
-                              </span>
+                    return (
+                      <div key={item.action} className="settings-cell-group">
+                        {item.isFirstAi && (
+                          <div className="settings-cell settings-subhead-cell">
+                            {t.settings.shortcutsAiSubgroup}
+                          </div>
+                        )}
+                        <div className="settings-cell shortcut-row-cell">
+                          <span id={rowTitleId} className="shortcut-row-label">
+                            {item.label}
+                          </span>
+                          <div className="shortcut-row-controls">
+                            <button
+                              ref={(el) => {
+                                shortcutKeycapRefs.current[item.action] = el;
+                              }}
+                              id={keycapId}
+                              type="button"
+                              className={`shortcut-keycap-btn ${
+                                isRecording
+                                  ? "is-recording"
+                                  : isAssigned
+                                  ? "is-assigned"
+                                  : "is-unassigned"
+                              } ${
+                                highlightedShortcutAction === item.action
+                                  ? "is-highlighted"
+                                  : ""
+                              }`}
+                              aria-labelledby={`${rowTitleId} ${keycapId}`}
+                              aria-pressed={isRecording}
+                              title={
+                                isAssigned && !isRecording
+                                  ? t.settings.shortcutClickToChange
+                                  : undefined
+                              }
+                              onClick={() =>
+                                void startShortcutRecording(item.action)
+                              }
+                            >
+                              {isRecording ? (
+                                <span>{t.settings.recordingPrompt}</span>
+                              ) : isAssigned ? (
+                                <kbd className="shortcut-keycap-kbd">
+                                  {formatShortcutLabel(
+                                    item.accel,
+                                    isMac,
+                                    t.settings.unassigned,
+                                    true
+                                  )}
+                                </kbd>
+                              ) : (
+                                <>
+                                  <Keyboard size={11} aria-hidden="true" />
+                                  <span>{t.settings.recordBtn}</span>
+                                </>
+                              )}
+                            </button>
+                            {isAssigned && !isRecording ? (
+                              <button
+                                type="button"
+                                className="shortcut-clear-slot"
+                                aria-label={item.clearAria}
+                                onClick={() =>
+                                  void handleClearShortcut(item.action)
+                                }
+                              >
+                                <X size={12} aria-hidden="true" />
+                              </button>
+                            ) : (
+                              <span
+                                className="shortcut-clear-slot is-placeholder"
+                                aria-hidden="true"
+                              />
                             )}
+                          </div>
                         </div>
-                        <progress
-                          id={updateProgressId}
-                          className="update-progress"
-                          max={
-                            updateProgress.phase === "downloading" &&
-                            updateProgress.total_bytes &&
-                            updateProgress.total_bytes > 0
-                              ? updateProgress.total_bytes
-                              : undefined
-                          }
-                          value={
-                            updateProgress.phase === "downloading" &&
-                            updateProgress.total_bytes &&
-                            updateProgress.total_bytes > 0
-                              ? updateProgress.downloaded_bytes
-                              : undefined
-                          }
-                        />
                       </div>
-                    )}
+                    );
+                  })}
 
-                    {updateInfo.is_portable ? (
-                      <>
-                        <span className="field-hint">
-                          {t.settings.updatePortableHint}
+                  <div className="settings-cell settings-cell-toggle">
+                    <div className="settings-toggle-copy">
+                      <label
+                        htmlFor={cueSoundSwitchId}
+                        className="settings-toggle-title"
+                      >
+                        {t.settings.shortcutSoundTitle}
+                      </label>
+                      <span id={cueSoundHintId} className="field-hint">
+                        {t.settings.shortcutSoundHint(isMac)}
+                      </span>
+                    </div>
+                    <input
+                      id={cueSoundSwitchId}
+                      name="shortcut_sound_enabled"
+                      type="checkbox"
+                      role={supportsNativeSwitch ? undefined : "switch"}
+                      className="nc-toggle compact"
+                      checked={shortcutSoundEnabled}
+                      aria-describedby={cueSoundHintId}
+                      onChange={(e) =>
+                        void handleToggleShortcutSound(e.currentTarget.checked)
+                      }
+                      {...({ switch: "" } as Record<string, string>)}
+                    />
+                  </div>
+
+                  {shortcutError && (
+                    <div
+                      className="settings-cell settings-inline-error-cell"
+                      role="alert"
+                    >
+                      <div className="settings-inline-error">
+                        <TriangleAlert size={12} aria-hidden="true" />
+                        <span>{shortcutError}</span>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </section>
+
+              {/* 4. Updates */}
+              <section
+                className="settings-section"
+                aria-labelledby={updatesHeadingId}
+              >
+                <h3 id={updatesHeadingId} className="settings-section-heading">
+                  {t.settings.updatesGroup}
+                </h3>
+                <div className="settings-group-card">
+                  <div className="settings-cell settings-cell-stack">
+                    <div className="update-card-top">
+                      <div className="update-copy">
+                        <span className="update-title">
+                          {displayVersion
+                            ? `Shizuka v${displayVersion}`
+                            : "Shizuka"}
                         </span>
-                        <button
-                          type="button"
-                          className="btn primary"
-                          onClick={() => void handleOpenReleasesPage()}
-                        >
-                          <ExternalLink size={14} aria-hidden="true" />
-                          <span>{t.settings.openReleasesBtn}</span>
-                        </button>
-                      </>
-                    ) : (
+                        <span className="field-hint update-status" role="status">
+                          {updateChecking
+                            ? t.settings.updateChecking
+                            : updateInfo?.available && updateInfo.latest_version
+                            ? t.settings.updateAvailable(
+                                updateInfo.latest_version,
+                                updateInfo.is_portable
+                              )
+                            : updateInfo
+                            ? t.settings.updateUpToDate
+                            : t.settings.updateCheckPrompt}
+                        </span>
+                      </div>
                       <button
                         type="button"
-                        className="btn primary"
-                        disabled={updateInstalling}
-                        onClick={() => void handleInstallUpdate()}
+                        className="shortcut-record-btn"
+                        disabled={updateChecking || updateInstalling}
+                        onClick={() => void handleCheckForUpdate(false)}
                       >
-                        <Download size={14} aria-hidden="true" />
-                        <span>
-                          {updateInstalling
-                            ? t.settings.updateApplyingBtn
-                            : t.settings.updateNowBtn(
+                        {updateChecking ? (
+                          <progress
+                            className="loading-spinner"
+                            aria-label={t.settings.updateCheckingSpinnerAria}
+                          />
+                        ) : (
+                          <RefreshCw size={12} aria-hidden="true" />
+                        )}
+                        <span>{t.settings.updateCheckBtn}</span>
+                      </button>
+                    </div>
+
+                    {updateInfo?.available && (
+                      <div className="update-action-box">
+                        {pendingUpdateItems.length > 0 && (
+                          <div className="update-notes-preview">
+                            <span className="update-notes-heading">
+                              {t.settings.whatsNewHeading(
                                 updateInfo.latest_version ?? ""
                               )}
-                        </span>
-                      </button>
+                            </span>
+                            <ReleaseBulletList
+                              items={pendingUpdateItems}
+                              compact
+                            />
+                          </div>
+                        )}
+
+                        {updateInstalling && (
+                          <div className="update-progress-wrap">
+                            <div className="slider-top">
+                              <label htmlFor={updateProgressId}>
+                                {updateProgress.phase === "installing"
+                                  ? t.settings.updateInstallingProgress
+                                  : t.settings.updateDownloadingProgress}
+                              </label>
+                              {updateProgress.total_bytes &&
+                                updateProgress.total_bytes > 0 && (
+                                  <span className="slider-val">
+                                    {Math.min(
+                                      100,
+                                      Math.round(
+                                        (updateProgress.downloaded_bytes /
+                                          updateProgress.total_bytes) *
+                                          100
+                                      )
+                                    )}
+                                    %
+                                  </span>
+                                )}
+                            </div>
+                            <progress
+                              id={updateProgressId}
+                              className="update-progress"
+                              max={
+                                updateProgress.phase === "downloading" &&
+                                updateProgress.total_bytes &&
+                                updateProgress.total_bytes > 0
+                                  ? updateProgress.total_bytes
+                                  : undefined
+                              }
+                              value={
+                                updateProgress.phase === "downloading" &&
+                                updateProgress.total_bytes &&
+                                updateProgress.total_bytes > 0
+                                  ? updateProgress.downloaded_bytes
+                                  : undefined
+                              }
+                            />
+                          </div>
+                        )}
+
+                        {updateInfo.is_portable ? (
+                          <>
+                            <span className="field-hint">
+                              {t.settings.updatePortableHint}
+                            </span>
+                            <button
+                              type="button"
+                              className="btn primary"
+                              onClick={() => void handleOpenReleasesPage()}
+                            >
+                              <ExternalLink size={14} aria-hidden="true" />
+                              <span>{t.settings.openReleasesBtn}</span>
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn primary"
+                            disabled={updateInstalling}
+                            onClick={() => void handleInstallUpdate()}
+                          >
+                            <Download size={14} aria-hidden="true" />
+                            <span>
+                              {updateInstalling
+                                ? t.settings.updateApplyingBtn
+                                : t.settings.updateNowBtn(
+                                    updateInfo.latest_version ?? ""
+                                  )}
+                            </span>
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    {updateError && (
+                      <div className="settings-inline-error" role="alert">
+                        <TriangleAlert size={12} aria-hidden="true" />
+                        <span>{updateError}</span>
+                      </div>
                     )}
                   </div>
-                )}
 
-                {updateError && (
-                  <div className="error-banner" role="alert">
-                    {updateError}
-                  </div>
-                )}
-
-                <div className="update-links-row">
                   <button
                     ref={releaseNotesTriggerRef}
                     type="button"
-                    className="shortcut-record-btn update-link-btn"
+                    className="settings-cell settings-nav-row"
                     onClick={openReleaseNotesView}
                   >
-                    <FileText size={12} aria-hidden="true" />
-                    <span>{t.settings.releaseNotesBtn}</span>
+                    <span className="settings-nav-label-wrap">
+                      <span>{t.settings.releaseNotesBtn}</span>
+                      {updateInfo?.available && (
+                        <span
+                          className="settings-inline-dot"
+                          aria-hidden="true"
+                        />
+                      )}
+                    </span>
+                    <ChevronRight
+                      size={14}
+                      className="settings-nav-chevron"
+                      aria-hidden="true"
+                    />
                   </button>
+
                   {!(updateInfo?.available && updateInfo.is_portable) && (
                     <button
                       type="button"
-                      className="shortcut-record-btn update-link-btn"
+                      className="settings-cell settings-nav-row"
                       onClick={() => void handleOpenReleasesPage()}
                       aria-label={t.settings.openGithubReleasesAria}
                     >
-                      <ExternalLink size={12} aria-hidden="true" />
                       <span>{t.settings.githubReleasesBtn}</span>
+                      <ExternalLink
+                        size={13}
+                        className="settings-nav-chevron"
+                        aria-hidden="true"
+                      />
                     </button>
                   )}
                 </div>
-              </div>
-            </div>
-          </div>
-          )}
+              </section>
 
-          <div className="settings-dialog-footer">
-            <span>
-              {displayVersion ? `Shizuka v${displayVersion}` : "Shizuka"}
-            </span>
-            {settingsView === "release_notes" && (
-              <button
-                type="button"
-                className="footer-link-btn"
-                onClick={() => void handleOpenReleasesPage()}
-                aria-label={t.settings.openGithubReleasesAria}
+              {/* 5. Diagnostics (Collapsed by Default) */}
+              <section
+                className="settings-section"
+                aria-label={t.settings.diagnosticsGroup}
               >
-                <span>{t.settings.githubReleasesBtn}</span>
-                <ExternalLink size={11} aria-hidden="true" />
-              </button>
-            )}
-          </div>
+                <details className="settings-group-card settings-disclosure-card">
+                  <summary className="settings-disclosure-summary">
+                    <span className="settings-disclosure-title">
+                      {t.settings.diagnosticsGroup}
+                    </span>
+                    <SettingsDiagSummaryMeta connState={connState} t={t} />
+                  </summary>
+                  <div className="settings-disclosure-body">
+                    <SettingsDiagGrid connState={connState} t={t} />
+                    <div className="settings-diag-footer">
+                      <div className="settings-diag-footer-actions">
+                        <button
+                          type="button"
+                          className="shortcut-record-btn"
+                          onClick={() => void handleCopyDiagnostics()}
+                        >
+                          {diagCopied ? (
+                            <Check size={12} aria-hidden="true" />
+                          ) : (
+                            <ClipboardCopy size={12} aria-hidden="true" />
+                          )}
+                          <span className="btn-label-sizer-wrap">
+                            <span className="btn-label-sizer" aria-hidden="true">
+                              {t.settings.diagCopyBtn}
+                            </span>
+                            <span className="btn-label-sizer" aria-hidden="true">
+                              {t.settings.diagCopiedBtn}
+                            </span>
+                            <span className="btn-label-live">
+                              {diagCopied
+                                ? t.settings.diagCopiedBtn
+                                : t.settings.diagCopyBtn}
+                            </span>
+                          </span>
+                        </button>
+                      </div>
+                      {diagError && (
+                        <div className="settings-inline-error" role="alert">
+                          <TriangleAlert size={12} aria-hidden="true" />
+                          <span>{diagError}</span>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </details>
+              </section>
+            </div>
+          )}
         </div>
       </dialog>
     </div>

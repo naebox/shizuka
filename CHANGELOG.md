@@ -6,6 +6,40 @@ Release history of key features, improvements, and bug fixes across **Shizuka** 
 
 ---
 
+## [0.9.0] (2026-12-03) — メイン画面・設定画面の全面デザイン刷新（和紙・墨トーン統一）＆ レイアウト安定化 / Full Main & Settings UI Redesign (Washi & Sumi Aesthetic) & Zero-Shift Layout
+
+### 主な変更点
+- **メイン画面を「和紙・墨の精密音響計器シート」へ全面刷新**
+  - 浮き上がったカード外枠・押せない装飾バッジ・ネオン発光・揺れや点滅のアニメーションを一掃し、`1px` の水平ヘアラインと余白で構成する静かな一枚シートへ刷新しました。
+  - 音声レベル表示を、1本のトラック上に「処理前の音（淡墨）」と「除去後の声（濃墨）」を重ね合わせるメーターへ変更し、削ぎ落とされた雑音量をひと目で把握できるようにしました。
+  - 通常稼働時は余計なバッジを出さず静かに保ち、ミュート・通話マイク消音・スルー（未処理）・音割れ・テストのみ（通話出力オフ）など注意が必要な状態だけを明確にお知らせします。
+- **設定画面（アプリ設定・AI アシスト設定・更新履歴）の再設計と全画面の色調統一**
+  - 設定画面を項目グループごとのカード＋`1px` 区切り線へ整理し、「AI アシスト設定」を独立セクションへ分離しました。また診断情報（`CPU 負荷`・`処理遅延` を集約）やマイ辞書・追加指示を折りたたみ式にすることで一覧性を高めました。
+  - ライトモードでの設定画面・更新履歴・小さなウィンドウの色合いをメイン画面と同じ清潔な和紙トーン（`#f7f7f5` 地＋白カード）へ統一し、ダークモードでもカードと操作部品の明暗差が自然に見えるよう調整しました。
+- **音声入力・聞き逃し要約・ショートカット導線の改善**
+  - 音声入力の録音中 UI を「完了して変換 ↵」と「キャンセル」が分かりやすいカプセルバーへ改善し、聞き逃し要約も保持時間切替（`オフ` / `1分` / `3分`）＋要約ボタンの2段構成に統一しました。
+  - ミュート行に左ラベル「マイク入力」を常設してショートカット未設定時の空白を解消し、各リンクに常時控えめな下線を付けて、未設定・設定済みのどちらからでも該当ショートカットの変更箇所へ直接ジャンプできるようにしました。
+  - 「フローティング小窓」の名称をわかりやすい「小さなウィンドウ」へ改め、ウィンドウ四隅の背景はみ出しと二重枠線を修正しました。
+- **状態切替時の画面の縦ズレ（レイアウトシフト）を全面解消**
+  - 音声入力の開始・終了やミュート切替、聞き逃し要約、各チューニング項目の ON/OFF 切替時に文字やボタンが微妙に上下へズレる現象をアプリ全体で解消しました。
+
+### What's Changed
+- **Redesigned Main Window as a Calm Washi & Sumi Precision Audio Sheet**
+  - Replaced floating card borders, non-interactive status pills, neon LED glows, and oscillating/pulsing animations with a clean single-sheet layout divided by `1px` horizontal hairlines.
+  - Introduced a **Superimposed Voice Level Meter** that layers denoised voice (crisp ink) directly over raw mic input (pale ink) on a single track so you can see the silenced noise gap at a glance.
+  - Stays quiet during normal operation and surfaces clear notices only when attention is needed—such as **Mic muted**, **Call mic muted**, **Bypass (unprocessed)**, **Clipping**, or **Test only (call output off)**.
+- **Redesigned Settings Dialog & Unified Light/Dark Surface Palette**
+  - Reorganized **Settings**, **AI Assist Settings**, and **Release Notes** into clean grouped cards with `1px` cell dividers, separated **AI Assist Settings** from **General**, and made **Diagnostics** (now including **CPU Load** and **Latency**) and **Custom Vocabulary** collapsible.
+  - Unified Light mode across Settings, Release Notes, and the mini summary window to match the main window's crisp Washi paper ground (`#f7f7f5`) and white cards (`#ffffff`), with balanced 4-layer elevation in Dark mode.
+- **Refined Voice Typing Capsule, Quick Summary & Direct Shortcut Navigation**
+  - Redesigned the active Voice Typing bar with grouped **Finish ↵** and **Cancel** buttons, and unified **Quick Summary** into an always-visible `Off / 1 min / 3 min` selector paired with a full-width action button.
+  - Added a persistent **Mic input** row label for balanced layout when shortcuts are unassigned, added subtle persistent underlines to all inline action links, and enabled clicking any shortcut label (assigned or unassigned) to jump directly to that keycap in Settings.
+  - Renamed **Floating Summary Card** to **Mini Window** (`Show summary in a mini window`) and fixed corner background bleed on frameless windows.
+- **Eliminated State-Switch Layout Shifts Across the Entire App**
+  - Locked row heights and button/status widths across idle, recording, processing, mute, bypass, clipping, and DSP toggles so text and controls never shift by even a pixel during state transitions.
+
+---
+
 ## [0.8.0] (2026-12-01) — AI アシスト機能（音声入力・聞き逃し要約・サウンド診断）＆ 画面・音声安定性の改善 / Opt-in AI Assist (Voice Dictation, Replay Summary & Sound Check) & UI Refinements
 
 ### 主な変更点
