@@ -19,14 +19,19 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<()> {
         macos_clip::set_clipboard_pbcopy(text)
     }
 
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_clip::set_clipboard(text)
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         let _ = text;
         Ok(())
     }
 }
 
-/// Simulates `Ctrl+V` (Windows) or `Cmd+V` (macOS) into the currently focused application.
+/// Simulates `Ctrl+V` (Windows/Linux) or `Cmd+V` (macOS) into the currently focused application.
 /// Callers should copy text via [`copy_text_to_clipboard`] first so the user never loses text
 /// even if OS accessibility permissions block synthetic keystrokes.
 pub fn simulate_auto_paste() -> AutoPasteOutcome {
@@ -40,7 +45,12 @@ pub fn simulate_auto_paste() -> AutoPasteOutcome {
         macos_clip::send_cmd_v()
     }
 
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_clip::send_ctrl_v()
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         AutoPasteOutcome::Pasted
     }
@@ -336,5 +346,116 @@ mod macos_clip {
         }
 
         AutoPasteOutcome::Pasted
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_clip {
+    use super::{AutoPasteOutcome, Result};
+    use anyhow::anyhow;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use std::thread;
+    use std::time::Duration;
+
+    fn pipe_to_command(program: &str, args: &[&str], text: &str) -> Result<bool> {
+        let mut child = match Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(anyhow!("failed to spawn {}: {}", program, e)),
+        };
+
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(text.as_bytes())?;
+        }
+        let status = child.wait()?;
+        if status.success() {
+            Ok(true)
+        } else {
+            Err(anyhow!("{} exited with status {}", program, status))
+        }
+    }
+
+    pub fn set_clipboard(text: &str) -> Result<()> {
+        let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+        let candidates: &[(&str, &[&str])] = if is_wayland {
+            &[
+                ("wl-copy", &["--type", "text/plain;charset=utf-8"]),
+                ("xclip", &["-selection", "clipboard"]),
+                ("xsel", &["--clipboard", "--input"]),
+            ]
+        } else {
+            &[
+                ("xclip", &["-selection", "clipboard"]),
+                ("xsel", &["--clipboard", "--input"]),
+                ("wl-copy", &["--type", "text/plain;charset=utf-8"]),
+            ]
+        };
+
+        let mut last_err: Option<anyhow::Error> = None;
+        for (prog, args) in candidates {
+            match pipe_to_command(prog, args, text) {
+                Ok(true) => return Ok(()),
+                Ok(false) => continue,
+                Err(e) => last_err = Some(e),
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            anyhow!("No Linux clipboard utility found (install wl-clipboard, xclip, or xsel)")
+        }))
+    }
+
+    fn run_paste_cmd(program: &str, args: &[&str]) -> Option<Result<(), String>> {
+        match Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+        {
+            Ok(status) if status.success() => Some(Ok(())),
+            Ok(status) => Some(Err(format!("{} exited with status {}", program, status))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => Some(Err(format!("failed to run {}: {}", program, e))),
+        }
+    }
+
+    pub fn send_ctrl_v() -> AutoPasteOutcome {
+        thread::sleep(Duration::from_millis(45));
+        let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+        let candidates: &[(&str, &[&str])] = if is_wayland {
+            &[
+                ("wtype", &["-M", "ctrl", "v", "-m", "ctrl"]),
+                ("ydotool", &["key", "29:1", "47:1", "47:0", "29:0"]),
+                ("xdotool", &["key", "--clearmodifiers", "ctrl+v"]),
+            ]
+        } else {
+            &[
+                ("xdotool", &["key", "--clearmodifiers", "ctrl+v"]),
+                ("wtype", &["-M", "ctrl", "v", "-m", "ctrl"]),
+                ("ydotool", &["key", "29:1", "47:1", "47:0", "29:0"]),
+            ]
+        };
+
+        let mut last_err: Option<String> = None;
+        for (prog, args) in candidates {
+            match run_paste_cmd(prog, args) {
+                Some(Ok(())) => return AutoPasteOutcome::Pasted,
+                Some(Err(e)) => last_err = Some(e),
+                None => continue,
+            }
+        }
+
+        AutoPasteOutcome::Failed(last_err.unwrap_or_else(|| {
+            "No auto-paste helper found (install wtype/ydotool on Wayland or xdotool on X11)"
+                .into()
+        }))
     }
 }

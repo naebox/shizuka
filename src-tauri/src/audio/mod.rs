@@ -2,6 +2,8 @@ pub mod aec;
 pub mod cue;
 pub mod devices;
 pub mod engine;
+#[cfg(target_os = "linux")]
+pub mod linux_pulse;
 pub mod loopback;
 pub mod processor;
 pub mod resampler;

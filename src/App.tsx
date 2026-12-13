@@ -1806,6 +1806,12 @@ export function App() {
     ? devices.platform === "macos"
     : typeof navigator !== "undefined" &&
       /Mac|iPhone|iPod|iPad/i.test(navigator.userAgent);
+  const isLinux = devices
+    ? devices.platform === "linux"
+    : typeof navigator !== "undefined" &&
+      /Linux/i.test(navigator.userAgent) &&
+      !/Android/i.test(navigator.userAgent);
+  const isWin = !isMac && !isLinux;
   const shortcutSoundEnabled = config?.shortcut_sound_enabled ?? true;
   const connState = telemetry?.connection_state ?? "running";
   const displayVersion = updateInfo?.current_version ?? appVersion;
@@ -1886,7 +1892,7 @@ export function App() {
       <div className="topbar-sticky">
         <header
           ref={topbarRef}
-          className={`topbar ${isMac ? "is-mac" : "is-win"}`}
+          className={`topbar ${isMac ? "is-mac" : isWin ? "is-win" : "is-linux"}`}
           data-tauri-drag-region="deep"
         >
           <div className="topbar-start">
@@ -1945,7 +1951,7 @@ export function App() {
                 )}
               </button>
             </div>
-            {!isMac && (
+            {isWin && (
               <>
                 <span
                   className="topbar-divider"
@@ -2332,6 +2338,13 @@ export function App() {
                               <code>Shizuka Virtual Mic</code>
                               ）をワンクリックで導入できます（再起動不要）。
                             </>
+                          ) : isLinux ? (
+                            <>
+                              PipeWire / PulseAudio 仮想マイク（
+                              <code>Shizuka Virtual Mic</code>
+                              ）をワンクリックで作成します（管理者パスワード・再起動不要）。作成後は会議アプリのマイクに{" "}
+                              <code>Shizuka Virtual Mic</code> を選択してください。
+                            </>
                           ) : (
                             <>
                               VB-Audio 公式の WHQL 署名済み仮想ケーブル（Donationware:
@@ -2344,6 +2357,14 @@ export function App() {
                             Install the bundled MIT-licensed virtual mic (
                             <code>Shizuka Virtual Mic</code>) in one click, with
                             no restart required.
+                          </>
+                        ) : isLinux ? (
+                          <>
+                            Creates a PipeWire / PulseAudio virtual mic (
+                            <code>Shizuka Virtual Mic</code>) in one click, with
+                            no root password or restart required. After setup,
+                            select <code>Shizuka Virtual Mic</code> as your
+                            microphone in your call app.
                           </>
                         ) : (
                           <>
@@ -2374,6 +2395,8 @@ export function App() {
                             ? t.routing.driverInstallingBtn
                             : isMac
                             ? t.routing.driverInstallMacBtn
+                            : isLinux
+                            ? t.routing.driverInstallLinuxBtn
                             : t.routing.driverInstallWinBtn}
                         </span>
                       </button>

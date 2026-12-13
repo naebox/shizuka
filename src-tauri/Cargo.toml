@@ -1,6 +1,6 @@
 [package]
 name = "shizuka"
-version = "0.9.1"
+version = "0.10.0"
 description = "Shizuka — Local Real-Time AI Microphone Noise Cancellation powered by DeepFilterNet3 + Neural VAD Gate"
 authors = ["naebox"]
 edition = "2021"
@@ -57,6 +57,10 @@ objc2-core-audio = { version = "0.3", default-features = false, features = ["std
 objc2-core-audio-types = { version = "0.3", default-features = false, features = ["std", "CoreAudioBaseTypes"] }
 objc2-core-foundation = "0.3"
 objc2-foundation = "0.3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libpulse-binding = "2"
+libpulse-simple-binding = "2"
 
 # Important: build dependencies (tract / rubato / deep_filter) with opt-level = 3 and debug-assertions = false
 # so real-time 10ms budget never glitches AND tract-core 0.21.4 does not trip its debug-only duplicate const name

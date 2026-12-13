@@ -20,10 +20,12 @@ pub struct DeviceListResponse {
 }
 
 /// Checks whether a device name corresponds to a known virtual audio cable
-/// (VB-CABLE / VoiceMeeter on Windows, BlackHole / Loopback / Soundflower on macOS).
+/// (VB-CABLE / VoiceMeeter on Windows, BlackHole / Loopback / Soundflower on macOS,
+/// Shizuka Virtual Mic on macOS / Linux PipeWire / PulseAudio).
 pub fn is_virtual_audio_device(name: &str) -> bool {
     let lower = name.to_lowercase();
     lower.contains("shizuka virtual")
+        || lower.contains("shizuka_virtual_mic")
         || lower.contains("clearvoice virtual")
         || lower.contains("cable input")
         || lower.contains("cable output")
@@ -39,8 +41,8 @@ pub fn is_virtual_audio_device(name: &str) -> bool {
 /// Higher score means better candidate for the virtual microphone output sink.
 fn virtual_output_priority(name: &str) -> u8 {
     let lower = name.to_lowercase();
-    if lower.contains("shizuka virtual") {
-        115 // Native MIT Shizuka HAL driver on macOS
+    if lower.contains("shizuka virtual") || lower.contains("shizuka_virtual_mic") {
+        115 // Native MIT Shizuka HAL driver on macOS / PipeWire virtual mic on Linux
     } else if lower.contains("clearvoice virtual") {
         110 // Legacy ClearVoice HAL driver compatibility on macOS
     } else if lower.contains("cable input") || lower.contains("blackhole 2ch") {
@@ -56,7 +58,7 @@ fn virtual_output_priority(name: &str) -> u8 {
 
 /// Filters out multi-channel auxiliary virtual cable endpoints (such as VB-CABLE's "CABLE In 16ch")
 /// that are unnecessary and confusing for voice microphone routing.
-fn should_hide_device(name: &str) -> bool {
+pub(crate) fn should_hide_device(name: &str) -> bool {
     let lower = name.to_lowercase();
     lower.contains("cable in 16ch") || lower.contains("cable out 16ch")
 }
@@ -108,6 +110,64 @@ fn find_matching_device(
 }
 
 pub fn list_audio_devices() -> DeviceListResponse {
+    #[cfg(target_os = "linux")]
+    if let Some(snap) = crate::audio::linux_pulse::enumerate_pulse_devices() {
+        let mut inputs = Vec::new();
+        for dev in snap.sources {
+            if should_hide_device(&dev.display_name) {
+                continue;
+            }
+            let is_virt = is_virtual_audio_device(&dev.display_name)
+                || is_virtual_audio_device(&dev.internal_name);
+            inputs.push(AudioDeviceInfo {
+                name: dev.display_name,
+                is_default: dev.is_default,
+                is_virtual_cable: is_virt,
+                sample_rate: dev.sample_rate,
+                channels: dev.channels,
+            });
+        }
+
+        let mut outputs = Vec::new();
+        let mut best_virtual: Option<(u8, String)> = None;
+        for dev in snap.sinks {
+            if should_hide_device(&dev.display_name) {
+                continue;
+            }
+            let is_virt = is_virtual_audio_device(&dev.display_name)
+                || is_virtual_audio_device(&dev.internal_name);
+            let prio = virtual_output_priority(&dev.display_name)
+                .max(virtual_output_priority(&dev.internal_name));
+            if prio > 0 {
+                match &best_virtual {
+                    Some((best_p, _)) if *best_p >= prio => {}
+                    _ => best_virtual = Some((prio, dev.display_name.clone())),
+                }
+            }
+            outputs.push(AudioDeviceInfo {
+                name: dev.display_name,
+                is_default: dev.is_default,
+                is_virtual_cable: is_virt,
+                sample_rate: dev.sample_rate,
+                channels: dev.channels,
+            });
+        }
+
+        inputs.sort_by_key(|d| (d.is_virtual_cable, !d.is_default));
+        outputs.sort_by_key(|d| (!d.is_virtual_cable, !d.is_default));
+
+        let recommended_virtual_output = best_virtual.map(|(_, n)| n);
+        let has_virtual_cable = recommended_virtual_output.is_some();
+
+        return DeviceListResponse {
+            inputs,
+            outputs,
+            recommended_virtual_output,
+            has_virtual_cable,
+            platform: "linux".to_string(),
+        };
+    }
+
     let host = cpal::default_host();
 
     let default_in_name = host.default_input_device().and_then(|d| device_name(&d));
@@ -197,6 +257,11 @@ pub fn list_audio_devices() -> DeviceListResponse {
 
 /// Returns the current OS default physical (non-virtual) microphone name, if any.
 pub fn default_physical_input_name() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    if let Some(dev) = crate::audio::linux_pulse::find_pulse_input_device(None) {
+        return Some(dev.display_name);
+    }
+
     let host = cpal::default_host();
     if let Some(def) = host.default_input_device() {
         if let Some(name) = device_name(&def) {
@@ -241,6 +306,11 @@ pub fn find_input_device(preferred_name: Option<&str>) -> Option<cpal::Device> {
 
 /// Returns the current OS default physical (non-virtual) speaker/output device name, if any.
 pub fn default_physical_output_name() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    if let Some(dev) = crate::audio::linux_pulse::find_pulse_output_device(None, true) {
+        return Some(dev.display_name);
+    }
+
     let host = cpal::default_host();
     if let Some(def) = host.default_output_device() {
         if let Some(name) = device_name(&def) {

@@ -2,8 +2,12 @@ use anyhow::{anyhow, Context, Result};
 use audio_thread_priority::{
     demote_current_thread_from_real_time, promote_current_thread_to_real_time,
 };
+#[cfg(not(target_os = "linux"))]
 use cpal::traits::{DeviceTrait, StreamTrait};
-use cpal::{FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig};
+#[cfg(any(not(target_os = "linux"), test))]
+use cpal::{FromSample, Sample, SizedSample};
+#[cfg(not(target_os = "linux"))]
+use cpal::{SampleFormat, Stream, StreamConfig};
 use ringbuf::{traits::*, HeapRb};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
@@ -13,9 +17,10 @@ use std::time::{Duration, Instant};
 
 use crate::ai::capture::{AiCaptureHandle, AiCaptureSharedState, AiRtFrame};
 use crate::audio::aec::AecRefSink;
+#[cfg(not(target_os = "linux"))]
+use crate::audio::devices::{device_name, find_input_device, find_output_device};
 use crate::audio::devices::{
-    default_physical_input_name, default_physical_output_name, device_name, find_input_device,
-    find_output_device, list_audio_devices,
+    default_physical_input_name, default_physical_output_name, list_audio_devices,
 };
 use crate::audio::loopback::{build_aec_loopback_stream, LoopbackPipeline};
 use crate::audio::processor::{soft_limit, NoiseProcessor, DFN_HOP_SIZE, DFN_SAMPLE_RATE};
@@ -452,6 +457,34 @@ struct MonitorSink {
     sr_mon: u32,
 }
 
+#[cfg(target_os = "linux")]
+type AudioStreamHandle = crate::audio::linux_pulse::PulseAudioStream;
+#[cfg(not(target_os = "linux"))]
+type AudioStreamHandle = Stream;
+
+fn input_device_exists(preferred_name: Option<&str>) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        crate::audio::linux_pulse::find_pulse_input_device(preferred_name).is_some()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        find_input_device(preferred_name).is_some()
+    }
+}
+
+fn output_device_exists(preferred_name: Option<&str>, fallback_to_default: bool) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        crate::audio::linux_pulse::find_pulse_output_device(preferred_name, fallback_to_default)
+            .is_some()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        find_output_device(preferred_name, fallback_to_default).is_some()
+    }
+}
+
 struct RunningPipeline {
     stop_flag: Arc<AtomicBool>,
     worker_join: Option<JoinHandle<()>>,
@@ -460,8 +493,8 @@ struct RunningPipeline {
     speaker: SpeakerHandle,
     ai_capture: AiCaptureHandle,
     active_input_name: String,
-    _input_stream: Stream,
-    _virtual_output_stream: Option<Stream>,
+    _input_stream: AudioStreamHandle,
+    _virtual_output_stream: Option<AudioStreamHandle>,
 }
 
 impl RunningPipeline {
@@ -518,7 +551,7 @@ impl Drop for WorkerInitGuard {
 }
 
 struct MonitorPipeline {
-    _stream: Stream,
+    _stream: AudioStreamHandle,
 }
 
 impl Drop for MonitorPipeline {
@@ -1398,7 +1431,7 @@ fn audio_control_loop(
                             shared.reconnect_count.fetch_add(1, Ordering::Relaxed);
                             reset_audio_meters(&shared);
 
-                            let input_missing = find_input_device(cur_in_dev.as_deref()).is_none();
+                            let input_missing = !input_device_exists(cur_in_dev.as_deref());
                             if let Ok(mut st) = shared.status.lock() {
                                 st.active_input_name = None;
                                 st.active_output_name = None;
@@ -1617,7 +1650,7 @@ fn audio_control_loop(
                         && !shared.virtual_out_connected.load(Ordering::Relaxed)
                         && wd.next_virt_reattach_at.is_none_or(|t| Instant::now() >= t)
                     {
-                        if find_output_device(cur_out_dev.as_deref(), false).is_some() {
+                        if output_device_exists(cur_out_dev.as_deref(), false) {
                             diagnostics::info(
                                 "Configured virtual output available; attempting reattach",
                             );
@@ -1648,7 +1681,7 @@ fn audio_control_loop(
                     }
                 } else if wd.next_retry_at.is_none_or(|t| Instant::now() >= t) {
                     // Waiting for disconnected physical microphone or transient retry
-                    if find_input_device(cur_in_dev.as_deref()).is_some() {
+                    if input_device_exists(cur_in_dev.as_deref()) {
                         shared.reconnect_count.fetch_add(1, Ordering::Relaxed);
                         start_main(
                             cur_in_dev.clone(),
@@ -1689,6 +1722,77 @@ fn audio_control_loop(
     }
 }
 
+#[cfg(target_os = "linux")]
+fn build_live_monitor_stream(
+    mon_name: Option<&str>,
+    err_notifier: StreamErrorNotifier,
+) -> Result<(MonitorPipeline, MonitorSink, String)> {
+    let explicit = mon_name.filter(|s| !s.is_empty());
+    let mon_dev = crate::audio::linux_pulse::find_pulse_output_device(explicit, explicit.is_none())
+        .ok_or_else(|| {
+            if let Some(name) = explicit {
+                match i18n::current_locale() {
+                    Locale::Ja => anyhow!(
+                        "指定された再生デバイス「{}」が見つかりません（スピーカーへの誤出力を防ぐためマイクテストを停止しました）",
+                        name
+                    ),
+                    Locale::En => anyhow!(
+                        "Playback device \"{}\" was not found (Mic Test was stopped to prevent accidental speaker feedback)",
+                        name
+                    ),
+                }
+            } else {
+                anyhow!(
+                    "{}",
+                    tr(
+                        "マイクテスト用のスピーカー／ヘッドホンが見つかりません",
+                        "No speakers or headphones found for Mic Test"
+                    )
+                )
+            }
+        })?;
+    let actual_mon_name = mon_dev.display_name.clone();
+    let sr_mon = mon_dev.sample_rate;
+
+    let mon_target = ((sr_mon as usize) * 30) / 1000;
+    let mon_rb = HeapRb::<f32>::new((sr_mon as usize / 2).max(8_192));
+    let (mut mon_prod, mon_cons) = mon_rb.split();
+    let _ = mon_prod.push_slice(&vec![0.0f32; mon_target]);
+
+    let resampler = AdaptiveOutputResampler::new(sr_mon)?;
+    let drift = DriftController::new(mon_target, sr_mon);
+    let stream = crate::audio::linux_pulse::spawn_pulse_output_stream(
+        &mon_dev,
+        "Mic Test Monitor",
+        mon_cons,
+        None,
+        err_notifier,
+    )
+    .with_context(|| match i18n::current_locale() {
+        Locale::Ja => format!(
+            "再生デバイス「{}」のストリーム作成に失敗しました",
+            actual_mon_name
+        ),
+        Locale::En => format!(
+            "Failed to create output stream for playback device \"{}\"",
+            actual_mon_name
+        ),
+    })?;
+
+    Ok((
+        MonitorPipeline { _stream: stream },
+        MonitorSink {
+            prod: mon_prod,
+            resampler,
+            drift,
+            target_frames: mon_target,
+            sr_mon,
+        },
+        actual_mon_name,
+    ))
+}
+
+#[cfg(not(target_os = "linux"))]
 fn build_live_monitor_stream(
     mon_name: Option<&str>,
     err_notifier: StreamErrorNotifier,
@@ -1799,9 +1903,18 @@ fn build_main_pipeline(
     last_profile_mic: &mut Option<String>,
     profile_already_applied: bool,
 ) -> std::result::Result<RunningPipeline, PipelineStartError> {
+    #[cfg(target_os = "linux")]
+    let in_dev = crate::audio::linux_pulse::find_pulse_input_device(in_name).ok_or_else(|| {
+        PipelineStartError::WaitingForDevice(in_name.filter(|s| !s.is_empty()).map(String::from))
+    })?;
+    #[cfg(target_os = "linux")]
+    let actual_in_name = in_dev.display_name.clone();
+
+    #[cfg(not(target_os = "linux"))]
     let in_dev = find_input_device(in_name).ok_or_else(|| {
         PipelineStartError::WaitingForDevice(in_name.filter(|s| !s.is_empty()).map(String::from))
     })?;
+    #[cfg(not(target_os = "linux"))]
     let actual_in_name = device_name(&in_dev).unwrap_or_else(|| "Unknown Mic".into());
 
     // Restore per-microphone profile automatically on startup, OS default mic switch, or reconnect
@@ -1817,21 +1930,29 @@ fn build_main_pipeline(
         }
     }
     *last_profile_mic = Some(actual_in_name.clone());
-    let supported_in = in_dev
-        .default_input_config()
-        .context(tr(
-            "マイクの標準入力フォーマットを取得できません",
-            "Failed to query default microphone input format",
-        ))
-        .map_err(PipelineStartError::Other)?;
-    let in_sample_format = supported_in.sample_format();
-    let mut in_cfg: StreamConfig = supported_in.into();
-    // Request a low-latency buffer (~10ms) when supported by WASAPI/CoreAudio
-    in_cfg.buffer_size = cpal::BufferSize::Default;
-    let sr_in = in_cfg.sample_rate;
-    let ch_in = in_cfg.channels as usize;
 
-    // Optional virtual output device (e.g., CABLE Input on Windows, Shizuka Virtual Mic on macOS)
+    #[cfg(target_os = "linux")]
+    let sr_in = in_dev.sample_rate;
+
+    #[cfg(not(target_os = "linux"))]
+    let (in_sample_format, in_cfg, sr_in, ch_in) = {
+        let supported_in = in_dev
+            .default_input_config()
+            .context(tr(
+                "マイクの標準入力フォーマットを取得できません",
+                "Failed to query default microphone input format",
+            ))
+            .map_err(PipelineStartError::Other)?;
+        let fmt = supported_in.sample_format();
+        let mut cfg: StreamConfig = supported_in.into();
+        // Request a low-latency buffer (~10ms) when supported by WASAPI/CoreAudio
+        cfg.buffer_size = cpal::BufferSize::Default;
+        let sr = cfg.sample_rate;
+        let ch = cfg.channels as usize;
+        (fmt, cfg, sr, ch)
+    };
+
+    // Optional virtual output device (e.g., CABLE Input on Windows, Shizuka Virtual Mic on macOS/Linux)
     let mut actual_out_name: Option<String> = None;
     let mut sr_out = DFN_SAMPLE_RATE as u32;
     let mut virtual_out_warning: Option<String> = None;
@@ -1842,10 +1963,44 @@ fn build_main_pipeline(
 
     // Optional Virtual Output RingBuffer + Stream
     let mut out_prod_opt = None;
-    let mut virtual_stream_opt = None;
+    let mut virtual_stream_opt: Option<AudioStreamHandle> = None;
+    #[cfg(target_os = "linux")]
+    let mut pending_pulse_virt_out: Option<(
+        crate::audio::linux_pulse::PulseDeviceInfo,
+        ringbuf::HeapCons<f32>,
+    )> = None;
     let mut target_out_frames = (sr_out as usize * 30) / 1000; // 30ms target latency
 
     if let Some(target_out) = out_name.filter(|s| !s.is_empty()) {
+        #[cfg(target_os = "linux")]
+        match crate::audio::linux_pulse::find_pulse_output_device(Some(target_out), false) {
+            Some(out_dev) => {
+                sr_out = out_dev.sample_rate;
+                target_out_frames = ((sr_out as usize) * 30) / 1000;
+                let out_rb_cap = (sr_out as usize / 2).max(8_192);
+                let out_rb = HeapRb::<f32>::new(out_rb_cap);
+                let (mut out_prod, out_cons) = out_rb.split();
+                let silence = vec![0.0f32; target_out_frames];
+                let _ = out_prod.push_slice(&silence);
+                actual_out_name = Some(out_dev.display_name.clone());
+                out_prod_opt = Some(out_prod);
+                pending_pulse_virt_out = Some((out_dev, out_cons));
+            }
+            None => {
+                virtual_out_warning = Some(match i18n::current_locale() {
+                    Locale::Ja => format!(
+                        "仮想出力「{}」が見つかりません（再接続待ち）",
+                        target_out
+                    ),
+                    Locale::En => format!(
+                        "Virtual output \"{}\" not found (waiting to reconnect)",
+                        target_out
+                    ),
+                });
+            }
+        }
+
+        #[cfg(not(target_os = "linux"))]
         match find_output_device(Some(target_out), false) {
             Some(out_dev) => match out_dev.default_output_config() {
                 Ok(supported_out) => {
@@ -2496,27 +2651,73 @@ fn build_main_pipeline(
         .thread()
         .clone();
     let in_err_notifier = StreamErrorNotifier::new(cmd_tx.clone(), generation, StreamKind::Input);
-    let input_stream = build_input_stream_to_rb(
+
+    #[cfg(target_os = "linux")]
+    let input_stream = crate::audio::linux_pulse::spawn_pulse_input_stream(
         &in_dev,
-        &in_cfg,
-        in_sample_format,
-        ch_in,
         in_prod,
-        worker_thread_handle,
         Arc::clone(shared),
+        worker_thread_handle,
         in_err_notifier,
     )
+    .context(tr(
+        "マイク入力ストリームの開始に失敗しました",
+        "Failed to start microphone input stream",
+    ))
     .map_err(PipelineStartError::Other)?;
-    input_stream
-        .play()
-        .context(tr(
-            "マイク入力ストリームの開始に失敗しました",
-            "Failed to start microphone input stream",
-        ))
+
+    #[cfg(not(target_os = "linux"))]
+    let input_stream = {
+        let stream = build_input_stream_to_rb(
+            &in_dev,
+            &in_cfg,
+            in_sample_format,
+            ch_in,
+            in_prod,
+            worker_thread_handle,
+            Arc::clone(shared),
+            in_err_notifier,
+        )
         .map_err(PipelineStartError::Other)?;
+        stream
+            .play()
+            .context(tr(
+                "マイク入力ストリームの開始に失敗しました",
+                "Failed to start microphone input stream",
+            ))
+            .map_err(PipelineStartError::Other)?;
+        stream
+    };
 
     // Start virtual output stream AFTER both neural network init AND microphone stream startup
-    // so the 30ms silence prefill is never drained while WASAPI/CoreAudio spins up the mic.
+    // so the 30ms silence prefill is never drained while OS audio spins up the mic.
+    #[cfg(target_os = "linux")]
+    if let Some((out_dev, out_cons)) = pending_pulse_virt_out.take() {
+        let out_notifier =
+            StreamErrorNotifier::new(cmd_tx.clone(), generation, StreamKind::VirtualOutput);
+        match crate::audio::linux_pulse::spawn_pulse_output_stream(
+            &out_dev,
+            "Virtual Mic Output",
+            out_cons,
+            Some(Arc::clone(shared)),
+            out_notifier,
+        ) {
+            Ok(stream) => {
+                virtual_stream_opt = Some(stream);
+            }
+            Err(e) => {
+                let label = actual_out_name
+                    .take()
+                    .unwrap_or_else(|| tr("仮想出力", "Virtual Output").to_string());
+                virtual_out_warning = Some(match i18n::current_locale() {
+                    Locale::Ja => format!("仮想出力「{}」の再生開始に失敗しました: {:#}", label, e),
+                    Locale::En => format!("Failed to start virtual output \"{}\": {:#}", label, e),
+                });
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
     if let Some(virt_stream) = virtual_stream_opt.take() {
         match virt_stream.play() {
             Ok(()) => {
@@ -2569,6 +2770,7 @@ fn build_main_pipeline(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(not(target_os = "linux"))]
 fn build_input_stream_to_rb(
     device: &cpal::Device,
     config: &StreamConfig,
@@ -2677,12 +2879,14 @@ fn build_input_stream_to_rb(
     }
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
 struct StereoDownmixer {
     env0: f32,
     env1: f32,
     scale: f32,
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
 impl StereoDownmixer {
     fn new() -> Self {
         Self {
@@ -2735,12 +2939,14 @@ impl StereoDownmixer {
 /// Zero-allocation stack-resident downmixer for multi-channel (>2 ch) audio interfaces
 /// (e.g. 4–16 ch MOTU / Scarlett / Behringer mixers) so a single plugged-in XLR mic is not
 /// attenuated by `-12` to `-24 dB` under naive `1 / channels` division.
+#[cfg(any(not(target_os = "linux"), test))]
 struct MultiChannelDownmixer {
     channels: usize,
     envs: [f32; Self::MAX_TRACKED_CH],
     scale: f32,
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
 impl MultiChannelDownmixer {
     const MAX_TRACKED_CH: usize = 16;
 
@@ -2799,6 +3005,7 @@ impl MultiChannelDownmixer {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 fn build_input_typed<T>(
     device: &cpal::Device,
     config: &StreamConfig,
@@ -2892,6 +3099,7 @@ where
     Ok(stream)
 }
 
+#[cfg(not(target_os = "linux"))]
 fn build_output_stream_from_rb(
     device: &cpal::Device,
     config: &StreamConfig,
@@ -2989,6 +3197,7 @@ fn build_output_stream_from_rb(
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 fn build_output_typed<T>(
     device: &cpal::Device,
     config: &StreamConfig,

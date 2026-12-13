@@ -55,9 +55,25 @@ jobs:
             os_kind: macos
             rustflags: ""
             cache_key: "ci-macOS-release"
+          - label: "Linux x64"
+            platform: ubuntu-24.04
+            os_kind: linux
+            rustflags: ""
+            cache_key: "ci-Linux-release"
     env:
       RUSTFLAGS: ${{ matrix.rustflags }}
     steps:
+      - name: Install Linux Tauri & audio development libraries
+        if: matrix.os_kind == 'linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libasound2-dev \
+            libpulse-dev
       - name: Disable Windows Defender real-time scanning (faster MSVC builds)
         if: matrix.os_kind == 'windows'
         shell: pwsh

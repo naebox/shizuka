@@ -143,7 +143,13 @@ pub fn is_current_build_portable() -> bool {
                 .unwrap_or(true)
         })
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        // Tauri's Linux in-app updater replaces the running AppImage in place;
+        // .deb or source builds should direct users to GitHub Releases instead.
+        std::env::var_os("APPIMAGE").is_none()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         false
     }

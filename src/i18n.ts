@@ -73,6 +73,7 @@ export interface UiMessages {
     driverSpinnerAria: string;
     driverInstallingBtn: string;
     driverInstallMacBtn: string;
+    driverInstallLinuxBtn: string;
     driverInstallWinBtn: string;
   };
   tuning: {
@@ -484,6 +485,7 @@ const JA_MESSAGES: UiMessages = {
     driverSpinnerAria: "ドライバをセットアップ中",
     driverInstallingBtn: "公式ドライバをセットアップ中…",
     driverInstallMacBtn: "Shizuka Virtual Mic (MIT) を導入",
+    driverInstallLinuxBtn: "Shizuka Virtual Mic を作成",
     driverInstallWinBtn: "仮想マイクドライバを自動インストール",
   },
   tuning: {
@@ -919,6 +921,7 @@ const EN_MESSAGES: UiMessages = {
     driverSpinnerAria: "Installing virtual audio driver",
     driverInstallingBtn: "Setting up virtual driver…",
     driverInstallMacBtn: "Install Shizuka Virtual Mic (MIT)",
+    driverInstallLinuxBtn: "Create Shizuka Virtual Mic",
     driverInstallWinBtn: "Install Virtual Mic Driver",
   },
   tuning: {

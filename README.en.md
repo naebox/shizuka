@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Quiet the room. Keep your voice crystal clear.</strong><br />
-  Local Real-Time AI Microphone Noise Cancellation (Windows / macOS) · MIT License
+  Local Real-Time AI Microphone Noise Cancellation (Windows / macOS / Linux) · MIT License
 </p>
 
 <p align="center">
@@ -29,6 +29,8 @@ Get the latest installers from **[GitHub Releases](https://github.com/naebox/shi
 | **Windows (64-bit)** | `Shizuka_*_x64_en-US.msi` | MSI installer package (supports in-app auto-updates) |
 | **macOS (Apple Silicon)** | `Shizuka_*_aarch64.dmg` | For M1 and newer Macs (macOS 14+ · In-app auto-updates) |
 | **macOS (Intel)** | `Shizuka_*_x64.dmg` | For Intel Macs (macOS 14+ · In-app auto-updates) |
+| **Linux (x64 AppImage)** | `Shizuka_*_amd64.AppImage` | **Recommended**: Portable AppImage for PipeWire / PulseAudio distros (in-app auto-updates) |
+| **Linux (Debian / Ubuntu)** | `Shizuka_*_amd64.deb` | Debian / Ubuntu `.deb` package |
 
 > [!NOTE]
 > Because official builds are personal unsigned binaries, your OS may show a one-time confirmation prompt on first launch:
@@ -69,6 +71,12 @@ Get the latest installers from **[GitHub Releases](https://github.com/naebox/shi
 2. Click **Install Shizuka Virtual Mic (MIT)** in the setup banner and enter your Mac administrator password (installs the prebuilt Universal CoreAudio HAL plug-in—no Xcode tools or reboot required).
 3. In your voice or meeting app's audio settings, select **`Shizuka Virtual Mic`** as your Microphone.
    - *Note: When enabling **Echo Cancellation** for speaker calls, macOS 14.2+ will prompt once for **System Audio Recording** permission.*
+
+### Linux (PipeWire / PulseAudio)
+1. Launch **Shizuka** and click **Create Shizuka Virtual Mic** in the setup banner (no root password or reboot required; the virtual mic configuration is automatically persisted).
+2. Shizuka automatically routes its denoised output to `Shizuka Virtual Mic Input`.
+3. In your voice or meeting app's audio settings, select **`Shizuka Virtual Mic`** as your Microphone.
+   - *Note: For AI Voice Typing auto-paste, install `wl-clipboard` + `wtype` (or `ydotool`) on Wayland, or `xclip` + `xdotool` on X11.*
 
 ---
 

@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>周囲を静かに、声だけをクリアに。</strong><br />
-  AI マイクノイズキャンセリングアプリ (Windows / macOS) · MIT License
+  AI マイクノイズキャンセリングアプリ (Windows / macOS / Linux) · MIT License
 </p>
 
 <p align="center">
@@ -29,6 +29,8 @@
 | **Windows (64bit)** | `Shizuka_*_x64_en-US.msi` | MSI インストーラ（アプリ内自動更新対応） |
 | **macOS (Apple Silicon)** | `Shizuka_*_aarch64.dmg` | M1 以降の Mac 向け（アプリ内自動更新対応） |
 | **macOS (Intel)** | `Shizuka_*_x64.dmg` | Intel 搭載 Mac 向け（アプリ内自動更新対応） |
+| **Linux (x64 AppImage)** | `Shizuka_*_amd64.AppImage` | **推奨**：各種ディストリビューション対応（PipeWire / PulseAudio・アプリ内自動更新対応） |
+| **Linux (Debian / Ubuntu)** | `Shizuka_*_amd64.deb` | Debian / Ubuntu 系向けパッケージ |
 
 > [!NOTE]
 > 個人開発の未署名ビルドのため、初回起動時のみ OS の確認画面が表示される場合があります。
@@ -70,6 +72,12 @@
 2. 画面の案内に表示される **「Shizuka Virtual Mic (MIT) を導入」** をクリックし、Mac のパスワードを入力します（追加の開発ツール等は不要で、再起動なしですぐ認識されます）。
 3. 通話アプリのマイク設定で **`Shizuka Virtual Mic`** を選べば完了です。
    - ※ スピーカー通話向けに「エコー除去」を ON にした際は、初回のみ「システムオーディオ録音」の許可ダイアログが表示されるので許可してください（macOS 14.2 以降対応）。
+
+### Linux の場合（PipeWire / PulseAudio）
+1. **Shizuka** を起動し、画面の案内に表示される **「Shizuka Virtual Mic を作成」** をクリックします（管理者パスワードや再起動は不要で、設定は自動で永続化されます）。
+2. 作成が終わると出力先に `Shizuka Virtual Mic Input` が自動で選ばれます。
+3. 通話アプリのマイク設定で **`Shizuka Virtual Mic`** を選べば完了です。
+   - ※ AI 音声入力の自動ペーストを使う場合は、Wayland では `wl-clipboard` + `wtype`（または `ydotool`）、X11 では `xclip` + `xdotool` を入れておくと便利です。
 
 ---
 

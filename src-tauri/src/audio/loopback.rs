@@ -1,35 +1,45 @@
+#[cfg(not(target_os = "linux"))]
 use std::sync::atomic::AtomicU32;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 use std::sync::atomic::Ordering;
+#[cfg(not(target_os = "linux"))]
 use std::sync::Arc;
 
-use anyhow::{anyhow, Context, Result};
+#[cfg(not(target_os = "linux"))]
+use anyhow::{anyhow, Context};
+use anyhow::Result;
+#[cfg(not(target_os = "linux"))]
 use cpal::traits::DeviceTrait;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 use cpal::traits::StreamTrait;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig};
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 use ringbuf::traits::{Producer, Split};
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 use ringbuf::HeapRb;
 
 use crate::audio::aec::AecRefSink;
+#[cfg(not(target_os = "linux"))]
 use crate::audio::devices::{device_name, find_aec_reference_device};
 use crate::audio::engine::StreamErrorNotifier;
+#[cfg(not(target_os = "linux"))]
 use crate::i18n::{self, tr, Locale};
 
 /// Active OS speaker loopback stream handle.
 /// Pauses and tears down the underlying OS loopback stream (WASAPI Loopback on Windows,
-/// CoreAudio Process Tap + private Aggregate Device on macOS) cleanly when dropped.
+/// CoreAudio Process Tap + private Aggregate Device on macOS, PulseAudio/PipeWire `.monitor`
+/// source on Linux) cleanly when dropped.
 pub struct LoopbackPipeline {
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     _stream: Stream,
     #[cfg(target_os = "macos")]
     _macos_tap: macos_tap::MacosProcessTapStream,
+    #[cfg(target_os = "linux")]
+    _pulse_stream: crate::audio::linux_pulse::PulseAudioStream,
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 impl Drop for LoopbackPipeline {
     fn drop(&mut self) {
         let _ = self._stream.pause();
@@ -38,6 +48,25 @@ impl Drop for LoopbackPipeline {
 
 /// Opens a non-intrusive loopback capture stream on the target physical speaker output device
 /// so Shizuka's AEC3 engine receives the far-end conference speaker audio in real time.
+#[cfg(target_os = "linux")]
+pub(crate) fn build_aec_loopback_stream(
+    ref_name: Option<&str>,
+    err_notifier: StreamErrorNotifier,
+) -> Result<(LoopbackPipeline, AecRefSink, String)> {
+    let (stream, sink, actual_name) =
+        crate::audio::linux_pulse::spawn_pulse_aec_loopback_stream(ref_name, err_notifier)?;
+    Ok((
+        LoopbackPipeline {
+            _pulse_stream: stream,
+        },
+        sink,
+        actual_name,
+    ))
+}
+
+/// Opens a non-intrusive loopback capture stream on the target physical speaker output device
+/// so Shizuka's AEC3 engine receives the far-end conference speaker audio in real time.
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn build_aec_loopback_stream(
     ref_name: Option<&str>,
     err_notifier: StreamErrorNotifier,
@@ -167,7 +196,7 @@ pub(crate) fn build_aec_loopback_stream(
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn build_cpal_loopback_to_rb(
     device: &cpal::Device,
     config: &StreamConfig,
@@ -265,7 +294,7 @@ fn build_cpal_loopback_to_rb(
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn build_loopback_typed<T>(
     device: &cpal::Device,
     config: &StreamConfig,

@@ -99,8 +99,28 @@ jobs:
             os_kind: macos
             updater_target: darwin-x86_64
             arch_label: x64
+          - label: "Linux x64"
+            platform: ubuntu-24.04
+            target: ""
+            os_kind: linux
+            updater_target: linux-x86_64
+            arch_label: x64
 
     steps:
+      - name: Install Linux Tauri & audio development libraries
+        if: matrix.os_kind == 'linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libasound2-dev \
+            libpulse-dev \
+            libxdo-dev \
+            patchelf \
+            file
       - name: Disable Windows Defender real-time scanning (faster MSVC builds)
         if: matrix.os_kind == 'windows'
         shell: pwsh
@@ -153,6 +173,15 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: npm run tauri build -- --target ${{ matrix.target }} --config src-tauri/tauri.macos.release.conf.json
+
+      - name: Build Tauri application (Linux)
+        if: matrix.os_kind == 'linux'
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          NO_STRIP: "true"
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: npm run tauri build -- --bundles deb,appimage --config src-tauri/tauri.updater.conf.json
 
       - name: Package and upload Windows artifacts
         if: matrix.os_kind == 'windows'
@@ -261,6 +290,64 @@ jobs:
 
           rm -rf "src-tauri/target/${TARGET}/release/bundle" "src-tauri/resources/ShizukaAudio.driver" "${UPDATER_TAR_NAME}"
 
+      - name: Package and upload Linux artifacts
+        if: matrix.os_kind == 'linux'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+          VERSION: ${{ needs.prepare-release.outputs.version }}
+          UPDATER_TARGET: ${{ matrix.updater_target }}
+        run: |
+          shopt -s nullglob
+          APPIMAGES=(src-tauri/target/release/bundle/appimage/*.AppImage)
+          TAR_UPDATER=(src-tauri/target/release/bundle/appimage/*.AppImage.tar.gz)
+          DEBS=(src-tauri/target/release/bundle/deb/*.deb)
+
+          if [ ${#APPIMAGES[@]} -eq 0 ]; then
+            echo "No Linux AppImage artifacts found in src-tauri/target/release/bundle/appimage/"
+            exit 1
+          fi
+
+          # Tauri v2 signs *.AppImage directly (*.AppImage.sig); support legacy *.AppImage.tar.gz if present.
+          if [ ${#TAR_UPDATER[@]} -gt 0 ] && [ -f "${TAR_UPDATER[0]}.sig" ]; then
+            UPDATER_FILE="${TAR_UPDATER[0]}"
+            UPDATER_SIG="${TAR_UPDATER[0]}.sig"
+          elif [ -f "${APPIMAGES[0]}.sig" ]; then
+            UPDATER_FILE="${APPIMAGES[0]}"
+            UPDATER_SIG="${APPIMAGES[0]}.sig"
+          else
+            echo "No Linux updater signature (.AppImage.sig or .AppImage.tar.gz.sig) found!"
+            exit 1
+          fi
+
+          ASSETS=("${APPIMAGES[@]}")
+          if [ "${UPDATER_FILE}" != "${APPIMAGES[0]}" ]; then
+            ASSETS+=("${UPDATER_FILE}")
+          fi
+          if [ ${#DEBS[@]} -gt 0 ]; then
+            ASSETS+=("${DEBS[@]}")
+          fi
+
+          echo "Uploading Linux assets:"
+          printf '  %s\n' "${ASSETS[@]}"
+          gh release upload "$TAG" "${ASSETS[@]}" --clobber
+
+          mkdir -p updater_meta
+          UPDATER_NAME=$(basename "${UPDATER_FILE}")
+          SIG_CONTENT=$(tr -d '\r\n' < "${UPDATER_SIG}")
+          UPDATER_NAME="${UPDATER_NAME}" SIG_CONTENT="${SIG_CONTENT}" node -e '
+            const fs = require("fs");
+            const meta = {
+              target: process.env.UPDATER_TARGET,
+              file: process.env.UPDATER_NAME,
+              signature: process.env.SIG_CONTENT,
+            };
+            fs.writeFileSync(`updater_meta/${process.env.UPDATER_TARGET}.json`, JSON.stringify(meta, null, 2));
+          '
+
+          rm -rf "src-tauri/target/release/bundle" "src-tauri/target/release/shizuka"
+
       - name: Upload updater signature metadata
         uses: actions/upload-artifact@v7
         with:
@@ -319,7 +406,7 @@ jobs:
             };
           }
 
-          for (const reqTarget of ["windows-x86_64", "darwin-aarch64", "darwin-x86_64"]) {
+          for (const reqTarget of ["windows-x86_64", "darwin-aarch64", "darwin-x86_64", "linux-x86_64"]) {
             if (!platforms[reqTarget]) {
               throw new Error(`Missing updater metadata for target: ${reqTarget}`);
             }
@@ -345,7 +432,9 @@ jobs:
             --pattern "*.msi" \
             --pattern "*.zip" \
             --pattern "*.dmg" \
-            --pattern "*.app.tar.gz"
+            --pattern "*.app.tar.gz" \
+            --pattern "*.AppImage" \
+            --pattern "*.deb"
 
           (
             cd release_assets

@@ -48,14 +48,17 @@ impl Drop for InstallLockGuard {
 
 /// RAII cleanup guard guaranteeing temporary driver archives and extracted files are
 /// ALWAYS removed on every normal or early-error return path (AGENTS.md Invariant #1).
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 struct TempDirGuard(PathBuf);
 
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 impl TempDirGuard {
     fn path(&self) -> &Path {
         &self.0
     }
 }
 
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -187,14 +190,19 @@ pub fn install_virtual_audio_driver(resource_dir: Option<PathBuf>) -> Result<Ins
     {
         install_macos_mit_hal_driver(resource_dir.as_deref())
     }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    {
+        let _ = resource_dir;
+        install_linux_virtual_mic()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         let _ = resource_dir;
         Err(anyhow!(
             "{}",
             tr(
-                "自動セットアップは Windows および macOS のみ対応しています。",
-                "Automatic driver setup is supported on Windows and macOS only."
+                "自動セットアップは Windows、macOS および Linux のみ対応しています。",
+                "Automatic driver setup is supported on Windows, macOS, and Linux only."
             )
         ))
     }
@@ -603,6 +611,240 @@ fn install_macos_mit_hal_driver(resource_dir: Option<&Path>) -> Result<InstallDr
         message: tr(
             "Shizuka Virtual Mic をインストールしました。右上の更新ボタンを押してデバイスを再読み込みしてください。",
             "Shizuka Virtual Mic has been installed. Click the refresh button in the top right to rescan audio devices."
+        )
+        .into(),
+    })
+}
+
+#[cfg(target_os = "linux")]
+const PIPEWIRE_VIRTUAL_MIC_CONF: &str = r#"# Managed by Shizuka — Persistent PipeWire Virtual Microphone
+context.modules = [
+  {
+    name = libpipewire-module-loopback
+    args = {
+      node.description = "Shizuka Virtual Mic"
+      capture.props = {
+        node.name = "shizuka_virtual_mic_sink"
+        node.description = "Shizuka Virtual Mic Input"
+        media.class = Audio/Sink
+        audio.position = [ MONO ]
+        audio.rate = 48000
+      }
+      playback.props = {
+        node.name = "shizuka_virtual_mic_source"
+        node.description = "Shizuka Virtual Mic"
+        media.class = Audio/Source
+        audio.position = [ MONO ]
+        audio.rate = 48000
+      }
+    }
+  }
+]
+"#;
+
+#[cfg(target_os = "linux")]
+fn persist_linux_virtual_mic_config(is_pipewire: bool) -> Result<()> {
+    let config_root = dirs::config_dir().ok_or_else(|| {
+        anyhow!(
+            "{}",
+            tr(
+                "ユーザー設定ディレクトリを取得できませんでした。",
+                "Could not locate the user configuration directory."
+            )
+        )
+    })?;
+
+    if is_pipewire {
+        let dir = config_root.join("pipewire").join("pipewire.conf.d");
+        fs::create_dir_all(&dir).context(tr(
+            "PipeWire 設定ディレクトリの作成に失敗しました",
+            "Failed to create PipeWire configuration directory",
+        ))?;
+        let conf_path = dir.join("99-shizuka-virtual-mic.conf");
+        fs::write(&conf_path, PIPEWIRE_VIRTUAL_MIC_CONF).context(tr(
+            "PipeWire 仮想マイク設定ファイルの保存に失敗しました",
+            "Failed to write PipeWire virtual microphone configuration",
+        ))?;
+        diagnostics::info(format!(
+            "Wrote persistent PipeWire virtual mic config: {}",
+            conf_path.display()
+        ));
+    } else {
+        let dir = config_root.join("pulse");
+        fs::create_dir_all(&dir).context(tr(
+            "PulseAudio 設定ディレクトリの作成に失敗しました",
+            "Failed to create PulseAudio configuration directory",
+        ))?;
+        let pa_path = dir.join("default.pa");
+        let existing = fs::read_to_string(&pa_path).unwrap_or_default();
+        if !existing.contains("shizuka_virtual_mic_sink") {
+            let mut updated = existing;
+            if updated.trim().is_empty() {
+                updated.push_str(".include /etc/pulse/default.pa\n");
+            }
+            if !updated.ends_with('\n') {
+                updated.push('\n');
+            }
+            updated.push_str(
+                "\n# Managed by Shizuka — Persistent Virtual Microphone\n\
+                 load-module module-null-sink sink_name=shizuka_virtual_mic_sink channel_map=mono rate=48000 sink_properties=device.description=\"Shizuka\\ Virtual\\ Mic\\ Input\"\n\
+                 load-module module-remap-source master=shizuka_virtual_mic_sink.monitor source_name=shizuka_virtual_mic_source channels=1 channel_map=mono rate=48000 source_properties=device.description=\"Shizuka\\ Virtual\\ Mic\"\n",
+            );
+            fs::write(&pa_path, updated).context(tr(
+                "PulseAudio 設定ファイルの保存に失敗しました",
+                "Failed to write PulseAudio default.pa configuration",
+            ))?;
+            diagnostics::info(format!(
+                "Updated persistent PulseAudio virtual mic config: {}",
+                pa_path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn install_linux_virtual_mic() -> Result<InstallDriverResult> {
+    let info_out = Command::new("pactl").arg("info").output().map_err(|_| {
+        anyhow!(
+            "{}",
+            tr(
+                "pactl コマンドが見つかりません。pipewire-pulse または pulseaudio-utils をインストールしてください。",
+                "The `pactl` command was not found. Please install `pipewire-pulse` or `pulseaudio-utils`."
+            )
+        )
+    })?;
+
+    if !info_out.status.success() {
+        let stderr = String::from_utf8_lossy(&info_out.stderr);
+        return Err(anyhow!(
+            "{}",
+            match i18n::current_locale() {
+                Locale::Ja => format!(
+                    "PipeWire / PulseAudio サーバーに接続できませんでした: {}",
+                    stderr.trim()
+                ),
+                Locale::En => format!(
+                    "Could not connect to PipeWire / PulseAudio server: {}",
+                    stderr.trim()
+                ),
+            }
+        ));
+    }
+
+    let info_stdout = String::from_utf8_lossy(&info_out.stdout);
+    let is_pipewire = info_stdout.to_lowercase().contains("pipewire");
+
+    // Persist virtual mic configuration so it survives reboots cleanly.
+    if let Err(e) = persist_linux_virtual_mic_config(is_pipewire) {
+        diagnostics::warn(format!("Could not persist Linux virtual mic config: {:#}", e));
+    }
+
+    // Activate immediately in the current session if not already present.
+    let sinks_out = Command::new("pactl")
+        .args(["list", "short", "sinks"])
+        .output()
+        .context(tr(
+            "仮想マイクの現在状態を確認できませんでした",
+            "Failed to query current audio sinks via pactl",
+        ))?;
+    let sinks_text = String::from_utf8_lossy(&sinks_out.stdout);
+
+    if !sinks_text.contains("shizuka_virtual_mic_sink") {
+        let sink_out = Command::new("pactl")
+            .args([
+                "load-module",
+                "module-null-sink",
+                "sink_name=shizuka_virtual_mic_sink",
+                "channel_map=mono",
+                "rate=48000",
+                "sink_properties=device.description=\"Shizuka\\ Virtual\\ Mic\\ Input\"",
+            ])
+            .output()
+            .context(tr(
+                "仮想出力シンクの作成に失敗しました",
+                "Failed to load virtual sink module via pactl",
+            ))?;
+        if !sink_out.status.success() {
+            let err = String::from_utf8_lossy(&sink_out.stderr);
+            return Err(anyhow!(
+                "{}",
+                match i18n::current_locale() {
+                    Locale::Ja => format!("仮想出力シンクの作成に失敗しました: {}", err.trim()),
+                    Locale::En => format!("Failed to create virtual sink: {}", err.trim()),
+                }
+            ));
+        }
+    }
+
+    let sources_out = Command::new("pactl")
+        .args(["list", "short", "sources"])
+        .output()
+        .context(tr(
+            "仮想マイクソースの状態を確認できませんでした",
+            "Failed to query current audio sources via pactl",
+        ))?;
+    let sources_text = String::from_utf8_lossy(&sources_out.stdout);
+
+    if !sources_text.contains("shizuka_virtual_mic_source") {
+        let src_out = Command::new("pactl")
+            .args([
+                "load-module",
+                "module-remap-source",
+                "master=shizuka_virtual_mic_sink.monitor",
+                "source_name=shizuka_virtual_mic_source",
+                "channels=1",
+                "channel_map=mono",
+                "rate=48000",
+                "source_properties=device.description=\"Shizuka\\ Virtual\\ Mic\"",
+            ])
+            .output()
+            .context(tr(
+                "仮想マイクソースの作成に失敗しました",
+                "Failed to load virtual source module via pactl",
+            ))?;
+        if !src_out.status.success() {
+            let err = String::from_utf8_lossy(&src_out.stderr);
+            return Err(anyhow!(
+                "{}",
+                match i18n::current_locale() {
+                    Locale::Ja => format!("仮想マイクソースの作成に失敗しました: {}", err.trim()),
+                    Locale::En => format!("Failed to create virtual source: {}", err.trim()),
+                }
+            ));
+        }
+    }
+
+    for _ in 0..10 {
+        thread::sleep(Duration::from_millis(250));
+        let devs = list_audio_devices();
+        if devs.has_virtual_cable {
+            diagnostics::info(format!(
+                "Detected Linux virtual audio device: {:?}",
+                devs.recommended_virtual_output
+            ));
+            return Ok(InstallDriverResult {
+                success: true,
+                device_detected_now: true,
+                detected_device_name: devs.recommended_virtual_output,
+                reboot_recommended: false,
+                message: tr(
+                    "Shizuka Virtual Mic の作成が完了し自動接続しました！通話アプリのマイク設定で「Shizuka Virtual Mic」を選択してください。",
+                    "Shizuka Virtual Mic is ready and connected! Select \"Shizuka Virtual Mic\" as your microphone in your call app."
+                )
+                .into(),
+            });
+        }
+    }
+
+    Ok(InstallDriverResult {
+        success: true,
+        device_detected_now: false,
+        detected_device_name: None,
+        reboot_recommended: false,
+        message: tr(
+            "Shizuka Virtual Mic を作成しました。右上の更新ボタンを押してデバイスを再読み込みしてください。",
+            "Shizuka Virtual Mic has been created. Click the refresh button in the top right to rescan audio devices."
         )
         .into(),
     })

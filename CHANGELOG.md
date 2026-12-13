@@ -6,6 +6,28 @@ Release history of key features, improvements, and bug fixes across **Shizuka** 
 
 ---
 
+## [0.10.0] (2026-12-13) — Linux（PipeWire / PulseAudio・Wayland / X11）正式対応 / Full Linux Support (PipeWire / PulseAudio & Wayland / X11)
+
+### 主な変更点
+- **Linux（PipeWire / PulseAudio 環境）に正式対応（AppImage・`.deb` パッケージ配布＆自動更新対応）**
+  - PipeWire（`pipewire-pulse`）および PulseAudio 上の物理マイク・スピーカー・仮想マイクを分かりやすいデバイス名で自動検出し、低遅延（10ms）のリアルタイム AI ノイズ除去・周囲の話し声カット・自動ミュート・マイクテストが Windows / macOS と同等に動作します。
+- **Linux 向けワンクリック仮想マイク作成（管理者パスワード・再起動不要）**
+  - アプリ内の「Shizuka Virtual Mic を作成」ボタン 1 つで `Shizuka Virtual Mic` を即座に作成・自動接続し、PipeWire（`~/.config/pipewire/pipewire.conf.d/99-shizuka-virtual-mic.conf`）または PulseAudio（`~/.config/pulse/default.pa`）に設定を永続化します。
+- **Linux でのエコー除去（WebRTC AEC3）＆ AI アシスト連携に対応**
+  - スピーカーの `.monitor` ソースからリアルタイムにループバック音声を取得する Linux ネイティブのエコー除去（AEC3）に対応しました。
+  - AI 音声入力のクリップボードコピーおよび自動ペーストを Wayland（`wl-copy`・`wtype` / `ydotool`）および X11（`xclip` / `xsel`・`xdotool`）の両環境に対応しました。
+
+### What's Changed
+- **Added Full Linux Support (PipeWire / PulseAudio & AppImage / `.deb` Releases)**
+  - Added a native low-latency Linux audio backend (`libpulse` / `pipewire-pulse`) with human-readable device names, full DeepFilterNet3 noise cancellation, CAM++ voice isolation, VAD auto-mute, and live A/B mic testing across PipeWire and PulseAudio desktops, with signed AppImage auto-updates.
+- **One-Click Virtual Microphone Setup on Linux (No Root Password or Reboot Required)**
+  - Clicking **Create Shizuka Virtual Mic** immediately creates and connects `Shizuka Virtual Mic` via `pactl` and persists the virtual mic configuration under `~/.config/pipewire/pipewire.conf.d/99-shizuka-virtual-mic.conf` (or `~/.config/pulse/default.pa` on PulseAudio).
+- **Linux Echo Cancellation (WebRTC AEC3) & Wayland / X11 AI Assist Support**
+  - Added Linux speaker loopback capture from the target speaker's `.monitor` source so WebRTC AEC3 works natively on Linux.
+  - Implemented Linux clipboard copy and auto-paste for AI Voice Typing on both Wayland (`wl-copy`, `wtype` / `ydotool`) and X11 (`xclip` / `xsel`, `xdotool`).
+
+---
+
 ## [0.9.1] (2026-12-13) — 語頭の子音（さ行・た行・は行など）の途切れ・消音改善 / Improved Word-Initial Unvoiced Consonant Preservation
 
 ### 主な変更点

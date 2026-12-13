@@ -177,6 +177,8 @@ function buildReleaseMarkdown(version, subtitle, body) {
     `- **Windows（MSI パッケージ / MSI Package）**: \`Shizuka_${version}_x64_en-US.msi\``,
     `- **macOS（Apple Silicon / M1+）**: \`Shizuka_${version}_aarch64.dmg\``,
     `- **macOS（Intel）**: \`Shizuka_${version}_x64.dmg\``,
+    `- **Linux (x64 AppImage・自動更新対応 / Auto-update)**: \`Shizuka_${version}_amd64.AppImage\``,
+    `- **Linux (Debian / Ubuntu .deb)**: \`Shizuka_${version}_amd64.deb\``,
     "- **チェックサム / Checksums**: `SHA256SUMS.txt`",
     "",
     "> [!NOTE]",
