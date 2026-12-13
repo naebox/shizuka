@@ -2,13 +2,13 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Once};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use audio_thread_priority::{
-    demote_current_thread_from_real_time, promote_current_thread_to_real_time,
+    demote_current_thread_from_real_time, promote_current_thread_to_real_time, RtPriorityHandle,
 };
 use libpulse_binding::callbacks::ListResult;
 use libpulse_binding::context::{Context, FlagSet as ContextFlagSet, State as ContextState};
@@ -25,7 +25,27 @@ use crate::audio::devices::{is_virtual_audio_device, should_hide_device};
 use crate::audio::engine::{SharedAudioState, StreamErrorNotifier};
 use crate::i18n::{self, Locale};
 
-/// Snapshot of a single PulseAudio / PipeWire-Pulse device (source or sink).
+fn ignore_sigxcpu_once() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        // `audio_thread_priority` configures a process-wide `RLIMIT_RTTIME` soft limit on Linux
+        // so `rtkit` can promote audio I/O threads. Without a handler, exceeding the soft limit
+        // delivers `SIGXCPU`, whose default action terminates the process with a core dump.
+        // Ignoring `SIGXCPU` prevents spurious crashes while keeping rtkit's hard limit intact.
+        unsafe {
+            let _ = libc::signal(libc::SIGXCPU, libc::SIG_IGN);
+        }
+    });
+}
+
+fn promote_linux_io_thread_to_real_time(sr: u32) -> Option<RtPriorityHandle> {
+    ignore_sigxcpu_once();
+    // Pass `0` frames so `audio_thread_priority` uses its 50ms default soft slice instead of
+    // tightening the process-wide `RLIMIT_RTTIME` soft limit down to a single 10ms chunk.
+    promote_current_thread_to_real_time(0, sr).ok()
+}
+
+/// Metadata for a single PulseAudio / PipeWire-Pulse device (source or sink).
 #[derive(Debug, Clone)]
 pub struct PulseDeviceInfo {
     /// Internal PulseAudio / PipeWire node name (e.g. `alsa_input.pci-...`, `shizuka_virtual_mic_sink`).
@@ -460,7 +480,7 @@ pub(crate) fn spawn_pulse_input_stream(
                 }
             };
 
-            let rt_handle = promote_current_thread_to_real_time(frames_per_chunk as u32, sr).ok();
+            let rt_handle = promote_linux_io_thread_to_real_time(sr);
 
             // Pre-allocate reusable buffers once before entering the RT audio loop.
             let mut raw_buf = vec![0.0f32; frames_per_chunk * ch];
@@ -592,7 +612,7 @@ pub(crate) fn spawn_pulse_output_stream(
                 }
             };
 
-            let rt_handle = promote_current_thread_to_real_time(frames_per_chunk as u32, sr).ok();
+            let rt_handle = promote_linux_io_thread_to_real_time(sr);
 
             let mut mono_buf = vec![0.0f32; frames_per_chunk];
             let mut out_buf = vec![0.0f32; frames_per_chunk * ch];
@@ -831,5 +851,14 @@ mod tests {
         assert_eq!(spec.rate, 48_000);
         assert_eq!(spec.channels, 2);
         assert_eq!(spec.format, Format::F32le);
+    }
+
+    #[test]
+    fn test_ignore_sigxcpu_sets_sig_ign() {
+        ignore_sigxcpu_once();
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::sigaction(libc::SIGXCPU, std::ptr::null(), &mut action) };
+        assert_eq!(rc, 0);
+        assert_eq!(action.sa_sigaction, libc::SIG_IGN);
     }
 }

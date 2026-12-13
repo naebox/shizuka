@@ -1,4 +1,5 @@
 use anyhow::{anyhow, Context, Result};
+#[cfg(not(target_os = "linux"))]
 use audio_thread_priority::{
     demote_current_thread_from_real_time, promote_current_thread_to_real_time,
 };
@@ -41,6 +42,19 @@ fn store_f32(atom: &AtomicU32, val: f32) {
 #[inline]
 fn load_f32(atom: &AtomicU32) -> f32 {
     f32::from_bits(atom.load(Ordering::Relaxed))
+}
+
+/// Computes how many stale input samples to drop when the DSP worker falls far behind
+/// (e.g. after system sleep or a transient CPU stall) so it catches up cleanly instead of
+/// burning CPU through a huge backlog and inflating call latency.
+fn trim_input_backlog_samples(occupied: usize, sample_rate: u32, needed: usize) -> usize {
+    let sr = sample_rate.max(8_000) as usize;
+    let max_backlog = ((sr * 150) / 1000).max(needed.saturating_mul(4));
+    if occupied <= max_backlog {
+        return 0;
+    }
+    let keep = ((sr * 40) / 1000).max(needed.saturating_mul(2));
+    occupied.saturating_sub(keep)
 }
 
 #[inline]
@@ -2150,13 +2164,23 @@ fn build_main_pipeline(
                 }
             };
 
-            // Promote worker thread to OS real-time audio priority (Windows MMCSS Pro Audio / macOS CoreAudio RT)
+            // Promote worker thread to OS real-time audio priority on Windows (MMCSS Pro Audio)
+            // and macOS (CoreAudio RT). On Linux, `rtkit` SCHED_RR threads are policed by a strict
+            // `RLIMIT_RTTIME` watchdog (SIGXCPU at the soft limit / SIGKILL at the 200ms hard
+            // limit), which can kill the process during heavy DeepFilterNet3 + AEC3 inference
+            // bursts; keep `shizuka-rt-dsp` on SCHED_OTHER while PulseAudio I/O threads hold RT.
+            #[cfg(not(target_os = "linux"))]
             let rt_handle =
                 promote_current_thread_to_real_time(DFN_HOP_SIZE as u32, DFN_SAMPLE_RATE as u32)
                     .ok();
+            #[cfg(not(target_os = "linux"))]
             shared_worker
                 .rt_priority_active
                 .store(rt_handle.is_some(), Ordering::Relaxed);
+            #[cfg(target_os = "linux")]
+            shared_worker
+                .rt_priority_active
+                .store(false, Ordering::Relaxed);
 
             let mut in_chunk_scratch = vec![0.0f32; 4_096];
             let mut frame_48k_in = [0.0f32; DFN_HOP_SIZE];
@@ -2210,6 +2234,16 @@ fn build_main_pipeline(
                 // Process all available 10ms frames in queue
                 while !stop_worker.load(Ordering::Relaxed) {
                     let needed = in_resampler.input_frames_next();
+                    let stale_drop =
+                        trim_input_backlog_samples(in_cons.occupied_len(), sr_in, needed);
+                    if stale_drop > 0 {
+                        let skipped = in_cons.skip(stale_drop);
+                        if skipped > 0 {
+                            shared_worker
+                                .input_drop_count
+                                .fetch_add(skipped as u64, Ordering::Relaxed);
+                        }
+                    }
                     if in_cons.occupied_len() < needed {
                         break;
                     }
@@ -2616,6 +2650,7 @@ fn build_main_pipeline(
             shared_worker
                 .rt_priority_active
                 .store(false, Ordering::Relaxed);
+            #[cfg(not(target_os = "linux"))]
             if let Some(h) = rt_handle {
                 let _ = demote_current_thread_from_real_time(h);
             }
@@ -3440,5 +3475,17 @@ mod tests {
         notifier.notify(cpal::StreamError::DeviceNotAvailable);
         assert!(rx.try_recv().is_ok());
         assert!(rx.try_recv().is_err(), "Duplicate errors on same stream must be suppressed");
+    }
+
+    #[test]
+    fn test_trim_input_backlog_samples() {
+        // Normal operating occupancy (<= 150ms at 48kHz = 7200 samples) must not drop anything
+        assert_eq!(trim_input_backlog_samples(480, 48_000, 480), 0);
+        assert_eq!(trim_input_backlog_samples(7_200, 48_000, 480), 0);
+        // Severe backlog (e.g. 400ms = 19200 samples) trims down to latest 40ms (1920 samples)
+        assert_eq!(trim_input_backlog_samples(19_200, 48_000, 480), 17_280);
+        // Large host block (needed = 2048) preserves at least 4x threshold and 2x keep window
+        assert_eq!(trim_input_backlog_samples(8_192, 48_000, 2_048), 0);
+        assert_eq!(trim_input_backlog_samples(12_000, 48_000, 2_048), 7_904);
     }
 }
