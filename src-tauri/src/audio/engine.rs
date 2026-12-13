@@ -2180,9 +2180,9 @@ fn build_main_pipeline(
                                 raw_16k: frame_16k_ai_raw,
                                 enh_16k: frame_16k_ai_enh,
                                 ref_16k: frame_16k_ai_ref,
-                                speech_active: res.speech_active_now,
+                                speech_active: res.out_speech_active,
                                 clipped: res.clipped,
-                                lsnr_db: res.lsnr_db,
+                                lsnr_db: res.out_lsnr_db,
                             })
                             .is_ok()
                         {

@@ -19,6 +19,8 @@ const DFN3_STANDARD_BYTES: &[u8] = include_bytes!("../../models/DeepFilterNet3_o
 pub struct FrameProcessResult {
     pub lsnr_db: f32,
     pub speech_active_now: bool,
+    pub out_speech_active: bool,
+    pub out_lsnr_db: f32,
     pub vad_speaking: bool,
     pub voice_gate_blocked: bool,
     pub agc_gain_db: f32,
@@ -210,28 +212,38 @@ struct MechanicalDeclicker {
     lp_state: f32,
     hp_env_sq: f32,
     cur_hp_gain: f32,
+    click_run_subblocks: u8,
 }
 
 impl MechanicalDeclicker {
     /// ~2000 Hz 1st-order split at 48 kHz (`1 - exp(-2*pi*2000/48000)`).
     const ALPHA_LP: f32 = 0.2303;
+    /// Maximum consecutive 1.25ms sub-blocks treated as an isolated click transient (3.75ms).
+    /// Sustained high-frequency speech fricatives (`/s/`, `/sh/`, `/h/`) exceed this duration
+    /// and must never be latched down.
+    const MAX_CLICK_RUN_SUBBLOCKS: u8 = 3;
 
     fn new() -> Self {
         Self {
             lp_state: 0.0,
             hp_env_sq: 1e-7,
             cur_hp_gain: 1.0,
+            click_run_subblocks: 0,
         }
     }
 
     fn process_frame(&mut self, samples_480: &mut [f32]) {
-        let mut lp_sub = [0.0_f32; SUB_BLOCK_LEN];
-        let mut hp_sub = [0.0_f32; SUB_BLOCK_LEN];
+        let mut lp_all = [0.0_f32; DFN_HOP_SIZE];
+        let mut hp_all = [0.0_f32; DFN_HOP_SIZE];
+        let mut lp_sq = [0.0_f32; SUB_BLOCKS];
+        let mut hp_sq = [0.0_f32; SUB_BLOCKS];
+        let mut hf_dominant = [false; SUB_BLOCKS];
+        let mut peak_hp_sq = 0.0_f32;
 
         for b in 0..SUB_BLOCKS {
             let base = b * SUB_BLOCK_LEN;
-            let mut lp_sq = 0.0_f32;
-            let mut hp_sq = 0.0_f32;
+            let mut l_sq = 0.0_f32;
+            let mut h_sq = 0.0_f32;
 
             for i in 0..SUB_BLOCK_LEN {
                 let raw = samples_480[base + i];
@@ -242,29 +254,67 @@ impl MechanicalDeclicker {
                 }
                 let lp = self.lp_state;
                 let hp = x - lp;
-                lp_sub[i] = lp;
-                hp_sub[i] = hp;
-                lp_sq += lp * lp;
-                hp_sq += hp * hp;
+                lp_all[base + i] = lp;
+                hp_all[base + i] = hp;
+                l_sq += lp * lp;
+                h_sq += hp * hp;
             }
-            lp_sq /= SUB_BLOCK_LEN as f32;
-            hp_sq /= SUB_BLOCK_LEN as f32;
+            lp_sq[b] = l_sq / (SUB_BLOCK_LEN as f32);
+            hp_sq[b] = h_sq / (SUB_BLOCK_LEN as f32);
+            if hp_sq[b] > peak_hp_sq {
+                peak_hp_sq = hp_sq[b];
+            }
+            // -70 dBFS floor prevents faint mic self-noise / room hiss from tripping HF dominance
+            hf_dominant[b] = hp_sq[b] > 1e-7 && hp_sq[b] > lp_sq[b] * 0.35;
+        }
 
+        // Detect sustained high-frequency frication within this 10ms frame (>= 4 consecutive
+        // sub-blocks staying within ~8 dB of the frame's HF peak). Exponentially decaying clicks
+        // or two-click bursts never sustain a flat HF run, so click suppression stays active.
+        let flat_floor = peak_hp_sq * 0.15;
+        let mut max_hf_run = 0u8;
+        let mut cur_hf_run = 0u8;
+        for b in 0..SUB_BLOCKS {
+            if hf_dominant[b] && hp_sq[b] >= flat_floor {
+                cur_hf_run += 1;
+                if cur_hf_run > max_hf_run {
+                    max_hf_run = cur_hf_run;
+                }
+            } else {
+                cur_hf_run = 0;
+            }
+        }
+        let sustained_hf_frame = max_hf_run >= 4;
+
+        for b in 0..SUB_BLOCKS {
+            let base = b * SUB_BLOCK_LEN;
+            let h_sq = hp_sq[b];
             let env_ref = self.hp_env_sq.max(1e-9);
-            let spike_over_env = hp_sq / env_ref;
-            // Mechanical clicks jump > 5.5x above the recent >2 kHz envelope within 1.25ms
-            // and carry substantial high-band energy relative to <2 kHz vocal formants.
-            let is_click_spike =
-                hp_sq > 1e-8 && spike_over_env > 5.5 && hp_sq > lp_sq * 0.35;
+            let spike_over_env = h_sq / env_ref;
+
+            let raw_click_spike = hf_dominant[b] && spike_over_env > 5.5;
+            let is_click_spike = if raw_click_spike && !sustained_hf_frame {
+                self.click_run_subblocks = self.click_run_subblocks.saturating_add(1);
+                self.click_run_subblocks <= Self::MAX_CLICK_RUN_SUBBLOCKS
+            } else {
+                self.click_run_subblocks = 0;
+                false
+            };
 
             let target_gain = if is_click_spike {
-                let g = (1.5 * env_ref / hp_sq).sqrt().clamp(0.05, 1.0);
+                let g = (1.5 * env_ref / h_sq).sqrt().clamp(0.05, 1.0);
                 // Do not let rapid scroll-wheel detents inflate the background reference
-                self.hp_env_sq = 0.96 * self.hp_env_sq + 0.04 * (hp_sq * g * g);
+                self.hp_env_sq = 0.96 * self.hp_env_sq + 0.04 * (h_sq * g * g);
                 g
             } else {
-                let alpha = if hp_sq > self.hp_env_sq { 0.24 } else { 0.06 };
-                self.hp_env_sq = (self.hp_env_sq + alpha * (hp_sq - self.hp_env_sq)).max(1e-9);
+                let alpha = if sustained_hf_frame && h_sq > self.hp_env_sq {
+                    0.35
+                } else if h_sq > self.hp_env_sq {
+                    0.24
+                } else {
+                    0.06
+                };
+                self.hp_env_sq = (self.hp_env_sq + alpha * (h_sq - self.hp_env_sq)).max(1e-9);
                 1.0
             };
 
@@ -273,81 +323,213 @@ impl MechanicalDeclicker {
                 continue;
             }
 
-            let step = (target_gain - self.cur_hp_gain) / (SUB_BLOCK_LEN as f32);
-            let mut g = self.cur_hp_gain;
-            for i in 0..SUB_BLOCK_LEN {
-                g += step;
-                samples_480[base + i] = lp_sub[i] + hp_sub[i] * g;
+            if target_gain < self.cur_hp_gain {
+                // Fast ~0.25ms attack (12 samples) so sharp 1-2ms clicks are shaved before their peak passes
+                const ATTACK_LEN: usize = 12;
+                let step = (target_gain - self.cur_hp_gain) / (ATTACK_LEN as f32);
+                let mut g = self.cur_hp_gain;
+                for i in 0..SUB_BLOCK_LEN {
+                    if i < ATTACK_LEN {
+                        g += step;
+                    } else {
+                        g = target_gain;
+                    }
+                    samples_480[base + i] = lp_all[base + i] + hp_all[base + i] * g;
+                }
+            } else {
+                let step = (target_gain - self.cur_hp_gain) / (SUB_BLOCK_LEN as f32);
+                let mut g = self.cur_hp_gain;
+                for i in 0..SUB_BLOCK_LEN {
+                    g += step;
+                    samples_480[base + i] = lp_all[base + i] + hp_all[base + i] * g;
+                }
             }
             self.cur_hp_gain = target_gain;
         }
     }
 }
 
-/// Hysteresis + Onset-Confirmed + Voice-Discriminating VAD Noise Gate.
-/// Combines DeepFilterNet3's neural local SNR (`lsnr`) with sub-frame impulsiveness and spectral
-/// tilt checks so mouse clicks, scroll-wheel ratchets, and mousepad friction never pop the gate
-/// open during silence while keeping speech onsets and trailing syllables natural.
+const MAX_VAD_PRE_ROLL_FRAMES: usize = 3;
+
+#[derive(Clone, Copy)]
+struct PreRollSlot {
+    samples: [f32; DFN_HOP_SIZE],
+    speech_active: bool,
+    gate_open: bool,
+    rms_db: f32,
+    lsnr_db: f32,
+    sub_spike_ratio: f32,
+}
+
+impl PreRollSlot {
+    const fn zeroed(gate_open: bool) -> Self {
+        Self {
+            samples: [0.0_f32; DFN_HOP_SIZE],
+            speech_active: false,
+            gate_open,
+            rms_db: -120.0,
+            lsnr_db: -15.0,
+            sub_spike_ratio: 1.0,
+        }
+    }
+}
+
+struct VadPreRollOutput {
+    speech_active_now: bool,
+    out_speech_active: bool,
+    out_lsnr_db: f32,
+    out_vad_open: bool,
+    out_rms_db: f32,
+}
+
+/// Hysteresis + Onset-Confirmed + Pre-Roll + Voice-Discriminating VAD Noise Gate.
+/// Combines DeepFilterNet3's neural local SNR (`lsnr`) with sub-frame impulsiveness, spectral
+/// tilt checks, adaptive background noise floor tracking, and a fixed-latency stack ring buffer
+/// so unvoiced word-initial consonants (`/s/`, `/t/`, `/h/`) are retroactively rescued without
+/// false-opening on clicks, scrapes, or steady fan noise.
 struct VadGate {
     enabled: bool,
     open_thresh_db: f32,
     is_open: bool,
     onset_streak: u8,
+    fricative_streak: u8,
+    unvoiced_open_frames: u8,
     hold_frames_left: usize,
     envelope_gain: f32,
+    noise_floor_db: f32,
+    pre_roll_frames: usize,
+    ring: [PreRollSlot; MAX_VAD_PRE_ROLL_FRAMES],
+    ring_head: usize,
+    crossfade_from_ring: bool,
 }
 
 impl VadGate {
     const HOLD_FRAMES: usize = 15; // 150ms hangover hold after confirmed voiced speech
+    const FRICATIVE_PROVISIONAL_HOLD_FRAMES: usize = 5; // 50ms provisional hold for unvoiced fricative onset
 
+    #[cfg(test)]
     fn new(enabled: bool, open_thresh_db: f32) -> Self {
+        Self::with_pre_roll(enabled, open_thresh_db, MAX_VAD_PRE_ROLL_FRAMES)
+    }
+
+    fn with_pre_roll(enabled: bool, open_thresh_db: f32, pre_roll_frames: usize) -> Self {
+        let pre_roll_frames = pre_roll_frames.clamp(1, MAX_VAD_PRE_ROLL_FRAMES);
         Self {
             enabled,
             open_thresh_db: open_thresh_db.clamp(-18.0, 12.0),
             is_open: !enabled,
             onset_streak: 0,
+            fricative_streak: 0,
+            unvoiced_open_frames: 0,
             hold_frames_left: 0,
             envelope_gain: if enabled { 0.0 } else { 1.0 },
+            noise_floor_db: -68.0,
+            pre_roll_frames,
+            ring: [PreRollSlot::zeroed(!enabled); MAX_VAD_PRE_ROLL_FRAMES],
+            ring_head: 0,
+            crossfade_from_ring: false,
+        }
+    }
+
+    #[inline]
+    fn active_pre_roll_frames(&self) -> usize {
+        if self.enabled {
+            self.pre_roll_frames
+        } else {
+            0
         }
     }
 
     #[inline]
     fn set_params(&mut self, enabled: bool, open_thresh_db: f32) {
-        self.enabled = enabled;
         self.open_thresh_db = open_thresh_db.clamp(-18.0, 12.0);
+        if self.enabled != enabled {
+            self.enabled = enabled;
+            self.onset_streak = 0;
+            self.fricative_streak = 0;
+            self.unvoiced_open_frames = 0;
+            self.hold_frames_left = 0;
+            if enabled {
+                self.is_open = false;
+                self.ring = [PreRollSlot::zeroed(false); MAX_VAD_PRE_ROLL_FRAMES];
+                self.ring_head = 0;
+                self.crossfade_from_ring = false;
+            } else {
+                self.is_open = true;
+                self.crossfade_from_ring = true;
+            }
+        }
     }
 
-    /// Evaluates speech presence on pre-AGC post-DFN audio.
-    /// Returns `(speech_active_now, gate_open_or_speaking)`.
-    fn evaluate(&mut self, lsnr_db: f32, feat: FrameAcousticFeatures) -> (bool, bool) {
+    /// Evaluates VAD state and applies pre-roll buffering (or zero-latency bypass when disabled).
+    fn evaluate_and_preroll(
+        &mut self,
+        enh_480: &mut [f32],
+        lsnr_db: f32,
+        feat: FrameAcousticFeatures,
+    ) -> VadPreRollOutput {
         // Reject sharp 1-3ms mechanical impulses (mouse clicks, wheel ticks) and quiet high-frequency
         // PTFE mousepad friction unless accompanied by unmistakable high-SNR sibilant speech.
         let is_impulsive = feat.sub_spike_ratio >= 3.9;
-        let is_unvoiced_scrape = feat.hf_ratio >= 0.22
-            && (lsnr_db < self.open_thresh_db + 7.5 || feat.rms_db < -46.0);
+        let is_unvoiced_scrape =
+            feat.hf_ratio >= 0.22 && (lsnr_db < self.open_thresh_db + 7.5 || feat.rms_db < -46.0);
 
         if !self.enabled {
             self.is_open = true;
             self.onset_streak = 0;
+            self.fricative_streak = 0;
             let speech_now = !is_impulsive
                 && !is_unvoiced_scrape
                 && lsnr_db >= self.open_thresh_db
                 && feat.rms_db >= -58.0;
-            return (speech_now, speech_now);
+            if self.crossfade_from_ring {
+                // Clickless 10ms crossfade from next buffered ring frame (continuous with last output)
+                let prev_tail = self.ring[self.ring_head].samples;
+                for i in 0..DFN_HOP_SIZE {
+                    let t = (i + 1) as f32 / (DFN_HOP_SIZE as f32);
+                    enh_480[i] = prev_tail[i] * (1.0 - t) + enh_480[i] * t;
+                }
+                self.crossfade_from_ring = false;
+            }
+            return VadPreRollOutput {
+                speech_active_now: speech_now,
+                out_speech_active: speech_now,
+                out_lsnr_db: lsnr_db,
+                out_vad_open: speech_now,
+                out_rms_db: feat.rms_db,
+            };
         }
 
-        if self.is_open {
-            let speech_active_now = !is_impulsive
+        // Clamp LSNR guard floor to -11.5 dB so slider extremes (-15 dB) never hit DFN3's -15 dB floor
+        let fricative_lsnr_min = (self.open_thresh_db - 1.0).max(-11.5);
+        let candidate_fricative = !is_impulsive
+            && feat.sub_spike_ratio < 3.5
+            && feat.hf_ratio >= 0.22
+            && feat.rms_db >= -53.0
+            && feat.rms_db >= (self.noise_floor_db + 10.0)
+            && lsnr_db >= fricative_lsnr_min;
+
+        let was_open = self.is_open;
+        let mut voiced_confirmed = false;
+        let speech_active_now = if self.is_open {
+            let speech_now = !is_impulsive
                 && !is_unvoiced_scrape
                 && lsnr_db >= (self.open_thresh_db - 3.5)
                 && feat.rms_db >= -62.0;
+            let voiced_speech_now = speech_now && feat.hf_ratio < 0.18;
 
-            if speech_active_now {
-                // Only refill hangover hold on voiced/formant-bearing frames so unvoiced friction
-                // or clicks right after speech cannot keep extending the hold timer indefinitely.
-                if feat.hf_ratio < 0.18 {
-                    self.hold_frames_left = Self::HOLD_FRAMES;
-                }
+            if voiced_speech_now {
+                self.hold_frames_left = Self::HOLD_FRAMES;
+                self.unvoiced_open_frames = 0;
+                self.is_open = true;
+                voiced_confirmed = true;
+            } else if speech_now {
+                self.unvoiced_open_frames = self.unvoiced_open_frames.saturating_add(1);
+                self.is_open = true;
+            } else if candidate_fricative && self.unvoiced_open_frames < 20 {
+                // Keep long `/s/` alive up to ~200-250ms, but cut off sustained sighs/breaths
+                self.unvoiced_open_frames = self.unvoiced_open_frames.saturating_add(1);
+                self.hold_frames_left = self.hold_frames_left.max(2);
                 self.is_open = true;
             } else if self.hold_frames_left > 0 {
                 self.hold_frames_left -= 1;
@@ -355,9 +537,12 @@ impl VadGate {
             } else {
                 self.is_open = false;
                 self.onset_streak = 0;
+                self.fricative_streak = 0;
+                if !candidate_fricative {
+                    self.unvoiced_open_frames = 0;
+                }
             }
-
-            (speech_active_now, self.is_open)
+            voiced_speech_now
         } else {
             let candidate_onset = !is_impulsive
                 && !is_unvoiced_scrape
@@ -370,6 +555,28 @@ impl VadGate {
                 self.onset_streak = 0;
             }
 
+            if candidate_onset || candidate_fricative {
+                self.fricative_streak = self.fricative_streak.saturating_add(1);
+            } else {
+                self.fricative_streak = 0;
+                self.unvoiced_open_frames = 0;
+            }
+
+            // Track background post-DFN floor during non-voiced intervals (slow adaptation even if
+            // fricative_streak > 0 prevents infinite latch when ambient fan noise turns on)
+            if !is_impulsive && self.onset_streak == 0 {
+                let alpha = if self.fricative_streak > 0 {
+                    0.005
+                } else if feat.rms_db < self.noise_floor_db {
+                    0.08
+                } else {
+                    0.015
+                };
+                self.noise_floor_db = (self.noise_floor_db
+                    + alpha * (feat.rms_db - self.noise_floor_db))
+                    .clamp(-85.0, -35.0);
+            }
+
             // Require 2 consecutive 10ms frames (20ms) to filter out single-frame clicks/ticks,
             // OR open immediately on frame 1 when strong voiced formants arrive cleanly.
             let strong_voiced_onset = !is_impulsive
@@ -377,18 +584,67 @@ impl VadGate {
                 && lsnr_db >= (self.open_thresh_db + 8.0)
                 && feat.rms_db >= -48.0;
 
-            let open_now = self.onset_streak >= 2 || strong_voiced_onset;
+            let voiced_open = self.onset_streak >= 2 || strong_voiced_onset;
+            let fricative_only_open = !voiced_open
+                && self.unvoiced_open_frames < 20
+                && (self.fricative_streak >= 3
+                    || (self.fricative_streak >= 2 && lsnr_db >= (self.open_thresh_db + 6.0)));
+            let open_now = voiced_open || fricative_only_open;
             if open_now {
                 self.is_open = true;
-                self.hold_frames_left = Self::HOLD_FRAMES;
+                self.hold_frames_left = if voiced_open {
+                    Self::HOLD_FRAMES
+                } else {
+                    Self::FRICATIVE_PROVISIONAL_HOLD_FRAMES
+                };
+                self.unvoiced_open_frames = if voiced_open { 0 } else { 1 };
+                voiced_confirmed = voiced_open;
             }
+            // Do not mark unvoiced fricative-only openings as voiced speech for AGC / Speaker ID
+            voiced_open
+        };
 
-            (open_now, self.is_open)
+        let just_opened = !was_open && self.is_open;
+        if just_opened {
+            let max_spike = if voiced_confirmed { 5.8 } else { 3.9 };
+            let mut found_onset = false;
+            for offset in 0..self.pre_roll_frames {
+                let idx = (self.ring_head + offset) % self.pre_roll_frames;
+                if !found_onset
+                    && self.ring[idx].sub_spike_ratio < max_spike
+                    && self.ring[idx].rms_db >= -78.0
+                {
+                    found_onset = true;
+                }
+                if found_onset {
+                    self.ring[idx].gate_open = true;
+                }
+            }
+        }
+
+        let popped = self.ring[self.ring_head];
+        let slot = &mut self.ring[self.ring_head];
+        slot.samples.copy_from_slice(&enh_480[..DFN_HOP_SIZE]);
+        slot.speech_active = speech_active_now;
+        slot.gate_open = self.is_open;
+        slot.rms_db = feat.rms_db;
+        slot.lsnr_db = lsnr_db;
+        slot.sub_spike_ratio = feat.sub_spike_ratio;
+
+        self.ring_head = (self.ring_head + 1) % self.pre_roll_frames;
+        enh_480[..DFN_HOP_SIZE].copy_from_slice(&popped.samples);
+
+        VadPreRollOutput {
+            speech_active_now,
+            out_speech_active: popped.speech_active,
+            out_lsnr_db: popped.lsnr_db,
+            out_vad_open: popped.gate_open,
+            out_rms_db: popped.rms_db,
         }
     }
 
     /// Applies per-sample smooth gate envelope gain to `enh_480`.
-    fn apply_envelope(&mut self, enh_480: &mut [f32], atten_lim_db: f32) {
+    fn apply_envelope_for(&mut self, enh_480: &mut [f32], atten_lim_db: f32, gate_open: bool) {
         if !self.enabled {
             if (self.envelope_gain - 1.0).abs() < 1e-4 {
                 self.envelope_gain = 1.0;
@@ -403,7 +659,7 @@ impl VadGate {
 
         // Complete silence (0.0) in Balanced/Max modes; gentle -32 dB floor in Natural mode
         let closed_floor = if atten_lim_db >= 45.0 { 0.0 } else { 0.025 };
-        let target_gain = if self.is_open { 1.0 } else { closed_floor };
+        let target_gain = if gate_open { 1.0 } else { closed_floor };
 
         // Fast ~3.5ms attack on speech onset; smooth ~110ms exponential release after hold
         let alpha = if target_gain > self.envelope_gain {
@@ -470,8 +726,8 @@ impl VadAgc {
                 self.current_gain_db = 0.0;
             }
         } else if speech_active_now && pre_agc_rms_db >= Self::MIN_SPEECH_RMS_DB {
-            let desired_db = (Self::TARGET_RMS_DB - pre_agc_rms_db)
-                .clamp(Self::MIN_GAIN_DB, Self::MAX_GAIN_DB);
+            let desired_db =
+                (Self::TARGET_RMS_DB - pre_agc_rms_db).clamp(Self::MIN_GAIN_DB, Self::MAX_GAIN_DB);
             let alpha = if desired_db < self.current_gain_db {
                 Self::ALPHA_DOWN
             } else {
@@ -725,6 +981,10 @@ impl NoiseProcessor {
             "Expected DeepFilterNet3 hop_size of 480 samples at 48kHz"
         );
 
+        let pre_roll_frames = match variant {
+            ModelVariant::Standard => 3,
+            ModelVariant::LowLatency => 3,
+        };
         let lookahead = model.lookahead;
         Ok(Self {
             model,
@@ -746,7 +1006,7 @@ impl NoiseProcessor {
             input_gain_smoothed: input_gain_linear,
             atten_lim_db,
             pf_beta,
-            vad_gate: VadGate::new(vad_enabled, vad_thresh_db),
+            vad_gate: VadGate::with_pre_roll(vad_enabled, vad_thresh_db, pre_roll_frames),
             voice_gate_engaged: false,
             speaker_allowed: true,
             speaker_gate_gain: 1.0,
@@ -757,10 +1017,12 @@ impl NoiseProcessor {
         self.variant
     }
 
-    /// Algorithmic latency in ms: 10ms hop + lookahead frames (30ms for Standard, 10ms for LowLatency)
+    /// Algorithmic latency in ms: 10ms hop + lookahead frames (20ms Standard, 0ms LowLatency)
+    /// + VAD pre-roll frames when VAD gate is enabled (30ms Standard, 30ms LowLatency; 0ms when disabled)
     /// + 8ms causal margin only when AEC is actively engaged.
     pub fn algorithmic_latency_ms(&self) -> f32 {
-        (1 + self.model.lookahead) as f32 * 10.0 + self.aec.active_latency_ms()
+        (1 + self.model.lookahead + self.vad_gate.active_pre_roll_frames()) as f32 * 10.0
+            + self.aec.active_latency_ms()
     }
 
     #[inline]
@@ -942,19 +1204,21 @@ impl NoiseProcessor {
         }
 
         let feat = analyze_frame_acoustics(enh_out_480, &mut self.feat_prev_sample);
-        let pre_agc_rms_db = feat.rms_db;
 
-        // 4. Evaluate VAD BEFORE AGC so AGC gain never causes false gate openings
-        let (speech_active_now, vad_open) = self.vad_gate.evaluate(lsnr, feat);
+        // 4. Evaluate VAD BEFORE AGC & pre-roll so AGC gain never causes false gate openings
+        let vad_out = self.vad_gate.evaluate_and_preroll(enh_out_480, lsnr, feat);
         let spk_open = !self.voice_gate_engaged || self.speaker_allowed;
 
         // 5. Apply VAD + Speaker-gated AGC (updates gain only during confirmed user speech)
-        let agc_gain_db = self
-            .agc
-            .process(speech_active_now && spk_open, pre_agc_rms_db, enh_out_480);
+        let agc_gain_db = self.agc.process(
+            vad_out.out_speech_active && spk_open,
+            vad_out.out_rms_db,
+            enh_out_480,
+        );
 
         // 6. Apply VAD noise gate envelope + personalized speaker verification gate envelope
-        self.vad_gate.apply_envelope(enh_out_480, self.atten_lim_db);
+        self.vad_gate
+            .apply_envelope_for(enh_out_480, self.atten_lim_db, vad_out.out_vad_open);
 
         let target_spk_gain = if spk_open { 1.0_f32 } else { 0.0_f32 };
         if (self.speaker_gate_gain - target_spk_gain).abs() < 1e-4 {
@@ -977,8 +1241,8 @@ impl NoiseProcessor {
                 *s *= self.speaker_gate_gain;
             }
         }
-        let voice_gate_blocked = vad_open && !spk_open;
-        let vad_speaking = vad_open && spk_open;
+        let voice_gate_blocked = vad_out.out_vad_open && !spk_open;
+        let vad_speaking = vad_out.out_vad_open && spk_open;
 
         // 7. Post-AGC/VAD soft limiter & output clipping detection
         for s in enh_out_480.iter_mut() {
@@ -1028,7 +1292,9 @@ impl NoiseProcessor {
 
         FrameProcessResult {
             lsnr_db: lsnr,
-            speech_active_now,
+            speech_active_now: vad_out.speech_active_now,
+            out_speech_active: vad_out.out_speech_active,
+            out_lsnr_db: vad_out.out_lsnr_db,
             vad_speaking,
             voice_gate_blocked,
             agc_gain_db,
@@ -1070,8 +1336,8 @@ mod tests {
         for frame in 0..60 {
             for (i, s) in in_buf.iter_mut().enumerate() {
                 let n = (frame * DFN_HOP_SIZE + i) as f64;
-                *s = (2.0 * std::f64::consts::PI * freq_hz * n / DFN_SAMPLE_RATE as f64)
-                    .sin() as f32
+                *s = (2.0 * std::f64::consts::PI * freq_hz * n / DFN_SAMPLE_RATE as f64).sin()
+                    as f32
                     * 0.5;
             }
             hpf.process_frame(&in_buf, &mut out_buf);
@@ -1269,38 +1535,29 @@ mod tests {
             let t = i as f32 / DFN_SAMPLE_RATE as f32;
             *s = (2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.5;
         }
-        let res_hot = proc.process_frame_48k(
-            &hot,
-            None,
-            None,
-            &mut raw_out,
-            &mut enh_out,
-            &mut final_out,
+        let res_hot =
+            proc.process_frame_48k(&hot, None, None, &mut raw_out, &mut enh_out, &mut final_out);
+        assert!(
+            res_hot.clipped,
+            "Expected clipping flag on overdriven input"
         );
-        assert!(res_hot.clipped, "Expected clipping flag on overdriven input");
         for &s in &final_out {
-            assert!(s.abs() <= 1.0, "Soft limiter must keep samples within [-1, 1]");
+            assert!(
+                s.abs() <= 1.0,
+                "Soft limiter must keep samples within [-1, 1]"
+            );
         }
 
         // Enable mute: frame 1 fades down, frame 2 is completely silent
         proc.set_mic_muted(true);
-        let _ = proc.process_frame_48k(
-            &hot,
-            None,
-            None,
-            &mut raw_out,
-            &mut enh_out,
-            &mut final_out,
+        let _ =
+            proc.process_frame_48k(&hot, None, None, &mut raw_out, &mut enh_out, &mut final_out);
+        let res_muted =
+            proc.process_frame_48k(&hot, None, None, &mut raw_out, &mut enh_out, &mut final_out);
+        assert!(
+            !res_muted.clipped,
+            "Muted state should not emit clipping alerts"
         );
-        let res_muted = proc.process_frame_48k(
-            &hot,
-            None,
-            None,
-            &mut raw_out,
-            &mut enh_out,
-            &mut final_out,
-        );
-        assert!(!res_muted.clipped, "Muted state should not emit clipping alerts");
         let max_abs = final_out.iter().fold(0.0f32, |acc, &x| acc.max(x.abs()));
         assert_eq!(max_abs, 0.0, "Muted output must be completely silent");
     }
@@ -1354,14 +1611,8 @@ mod tests {
         bad[0] = f32::NAN;
         bad[1] = f32::INFINITY;
         bad[2] = f32::NEG_INFINITY;
-        let _ = proc.process_frame_48k(
-            &bad,
-            None,
-            None,
-            &mut raw_out,
-            &mut enh_out,
-            &mut final_out,
-        );
+        let _ =
+            proc.process_frame_48k(&bad, None, None, &mut raw_out, &mut enh_out, &mut final_out);
         for &s in &final_out {
             assert!(s.is_finite() && s.abs() <= 1.0);
         }
@@ -1374,7 +1625,7 @@ mod tests {
         gate.is_open = false;
         let mut buf = [0.5f32; DFN_HOP_SIZE];
         for _ in 0..800 {
-            gate.apply_envelope(&mut buf, 65.0);
+            gate.apply_envelope_for(&mut buf, 65.0, false);
         }
         assert_eq!(
             gate.envelope_gain, 0.0,
@@ -1660,5 +1911,721 @@ mod tests {
         }
         let speech_rms = (speech_out_rms_sq / (17 * DFN_HOP_SIZE) as f64).sqrt();
         assert!(speech_opened && speech_rms > 0.03);
+    }
+
+    fn synth_sibilant_s(frames: usize, rms_db: f32, seed_init: u32) -> Vec<[f32; DFN_HOP_SIZE]> {
+        // Realistic unvoiced alveolar fricative `/s/`:
+        // 3.5-8.5 kHz sibilant turbulence + subtle 1.8-2.6 kHz vocal-tract transition energy
+        // (real human `/s/` before `/o/` carries lip-rounding / vocal-tract resonances, unlike flat white noise).
+        let w1 = 2.0 * std::f32::consts::PI * 6200.0 / DFN_SAMPLE_RATE as f32;
+        let a1_bp = w1.sin() / (2.0 * 1.1);
+        let w2 = 2.0 * std::f32::consts::PI * 2400.0 / DFN_SAMPLE_RATE as f32;
+        let a2_bp = w2.sin() / (2.0 * 1.6);
+
+        let mut s1 = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+        let mut s2 = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+        let mut seed = seed_init;
+
+        let mut raw_frames = Vec::with_capacity(frames);
+        let mut sum_sq = 0.0_f64;
+        for f in 0..frames {
+            let mut buf = [0.0_f32; DFN_HOP_SIZE];
+            for (i, s) in buf.iter_mut().enumerate() {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let x0 = ((seed >> 8) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0;
+
+                let y1 =
+                    (a1_bp * x0 - a1_bp * s1.1 - (-2.0 * w1.cos()) * s1.2 - (1.0 - a1_bp) * s1.3)
+                        / (1.0 + a1_bp);
+                s1 = (x0, s1.0, y1, s1.2);
+
+                let y2 =
+                    (a2_bp * x0 - a2_bp * s2.1 - (-2.0 * w2.cos()) * s2.2 - (1.0 - a2_bp) * s2.3)
+                        / (1.0 + a2_bp);
+                s2 = (x0, s2.0, y2, s2.2);
+
+                let t = (f * DFN_HOP_SIZE + i) as f32 / DFN_SAMPLE_RATE as f32;
+                let mod_env = 0.75 + 0.25 * (2.0 * std::f32::consts::PI * 35.0 * t).sin();
+                // Natural lip-rounded `/s/` transition (weak 2.4 kHz resonance + dominant 6.2 kHz frication)
+                let val = (y1 * 0.85 + y2 * 0.35) * mod_env;
+                *s = val;
+                sum_sq += (val as f64) * (val as f64);
+            }
+            raw_frames.push(buf);
+        }
+        let cur_rms = (sum_sq / (frames * DFN_HOP_SIZE) as f64).sqrt().max(1e-12) as f32;
+        let target_rms = 10.0_f32.powf(rms_db / 20.0);
+        let scale = target_rms / cur_rms;
+        for buf in raw_frames.iter_mut() {
+            for s in buf.iter_mut() {
+                *s *= scale;
+            }
+        }
+        raw_frames
+    }
+
+    fn synth_vowel_o(frames: usize, rms_db: f32) -> Vec<[f32; DFN_HOP_SIZE]> {
+        let mut out = Vec::with_capacity(frames);
+        let mut sum_sq = 0.0_f64;
+        for f in 0..frames {
+            let mut buf = [0.0_f32; DFN_HOP_SIZE];
+            for (i, s) in buf.iter_mut().enumerate() {
+                let t = (f * DFN_HOP_SIZE + i) as f32 / DFN_SAMPLE_RATE as f32;
+                let mut v = 0.0_f32;
+                for h in 1..=18 {
+                    let freq = 140.0 * h as f32;
+                    let f1 = (-((freq - 480.0) / 140.0).powi(2)).exp();
+                    let f2 = 0.65 * (-((freq - 880.0) / 180.0).powi(2)).exp();
+                    let f3 = 0.25 * (-((freq - 2450.0) / 300.0).powi(2)).exp();
+                    let w = (0.2 / h as f32) + f1 + f2 + f3;
+                    v += w * (2.0 * std::f32::consts::PI * freq * t).sin();
+                }
+                *s = v;
+                sum_sq += (v as f64) * (v as f64);
+            }
+            out.push(buf);
+        }
+        let cur_rms = (sum_sq / (frames * DFN_HOP_SIZE) as f64).sqrt().max(1e-12) as f32;
+        let target_rms = 10.0_f32.powf(rms_db / 20.0);
+        let scale = target_rms / cur_rms;
+        for buf in out.iter_mut() {
+            for s in buf.iter_mut() {
+                *s *= scale;
+            }
+        }
+        out
+    }
+
+    fn synth_room_noise(frames: usize, rms_db: f32, seed_init: u32) -> Vec<[f32; DFN_HOP_SIZE]> {
+        let mut seed = seed_init;
+        let mut out = Vec::with_capacity(frames);
+        let mut sum_sq = 0.0_f64;
+        for _ in 0..frames {
+            let mut buf = [0.0_f32; DFN_HOP_SIZE];
+            for s in buf.iter_mut() {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let v = ((seed >> 8) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0;
+                *s = v;
+                sum_sq += (v as f64) * (v as f64);
+            }
+            out.push(buf);
+        }
+        let cur_rms = (sum_sq / (frames * DFN_HOP_SIZE) as f64).sqrt().max(1e-12) as f32;
+        let scale = 10.0_f32.powf(rms_db / 20.0) / cur_rms;
+        for buf in out.iter_mut() {
+            for s in buf.iter_mut() {
+                *s *= scale;
+            }
+        }
+        out
+    }
+
+    fn synth_aspirated_h(frames: usize, rms_db: f32, seed_init: u32) -> Vec<[f32; DFN_HOP_SIZE]> {
+        // Unvoiced glottal fricative `/h/`: broadband breathiness shaped around 1.2-3.0 kHz
+        let w = 2.0 * std::f32::consts::PI * 1900.0 / DFN_SAMPLE_RATE as f32;
+        let a_bp = w.sin() / (2.0 * 0.9);
+        let mut st = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+        let mut seed = seed_init;
+        let mut out = Vec::with_capacity(frames);
+        let mut sum_sq = 0.0_f64;
+        for _ in 0..frames {
+            let mut buf = [0.0_f32; DFN_HOP_SIZE];
+            for s in buf.iter_mut() {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let x0 = ((seed >> 8) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0;
+                let y = (a_bp * x0 - a_bp * st.1 - (-2.0 * w.cos()) * st.2 - (1.0 - a_bp) * st.3)
+                    / (1.0 + a_bp);
+                st = (x0, st.0, y, st.2);
+                *s = y;
+                sum_sq += (y as f64) * (y as f64);
+            }
+            out.push(buf);
+        }
+        let cur_rms = (sum_sq / (frames * DFN_HOP_SIZE) as f64).sqrt().max(1e-12) as f32;
+        let scale = 10.0_f32.powf(rms_db / 20.0) / cur_rms;
+        for buf in out.iter_mut() {
+            for s in buf.iter_mut() {
+                *s *= scale;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn test_declicker_preserves_sustained_sibilant_and_suppresses_clicks() {
+        let mut declicker = MechanicalDeclicker::new();
+        let silence = [0.0001_f32; DFN_HOP_SIZE];
+        for _ in 0..50 {
+            let mut s = silence;
+            declicker.process_frame(&mut s);
+        }
+
+        // 1. Sustained 100ms `/s/` immediately after silence must NOT be latched/attenuated
+        let s_frames = synth_sibilant_s(10, -34.0, 0xCAFE_BABE);
+        let mut in_sq = 0.0_f64;
+        let mut out_sq = 0.0_f64;
+        for f in &s_frames {
+            let mut buf = *f;
+            for &x in &buf {
+                in_sq += (x as f64) * (x as f64);
+            }
+            declicker.process_frame(&mut buf);
+            for &y in &buf {
+                out_sq += (y as f64) * (y as f64);
+            }
+        }
+        let drop_db = 10.0 * (out_sq / in_sq.max(1e-18)).max(1e-18).log10();
+        assert!(
+            drop_db > -1.5,
+            "MechanicalDeclicker must pass sustained /s/ without latching (got {:.2} dB)",
+            drop_db
+        );
+
+        // 2. Re-settle silence (180 frames = 1.8s so hp_env_sq decays back to floor), then inject 1.5ms click
+        for _ in 0..180 {
+            let mut s = silence;
+            declicker.process_frame(&mut s);
+        }
+        let mut click = [0.0_f32; DFN_HOP_SIZE];
+        for (offset, slot) in click[120..192].iter_mut().enumerate() {
+            let dt = offset as f32 / DFN_SAMPLE_RATE as f32;
+            let env = (-dt * 1500.0).exp();
+            let v = ((2.0 * std::f32::consts::PI * 4200.0 * dt).sin() * 0.7
+                + (2.0 * std::f32::consts::PI * 7600.0 * dt).sin() * 0.3)
+                * env
+                * 0.20;
+            *slot = v;
+        }
+        let mut click_in_sq = 0.0_f64;
+        for &x in &click {
+            click_in_sq += (x as f64) * (x as f64);
+        }
+        let click_tail_in_sq: f64 = click[144..192]
+            .iter()
+            .map(|&x| (x as f64) * (x as f64))
+            .sum();
+        declicker.process_frame(&mut click);
+        let click_out_sq: f64 = click.iter().map(|&x| (x as f64) * (x as f64)).sum();
+        let click_tail_out_sq: f64 = click[144..192]
+            .iter()
+            .map(|&x| (x as f64) * (x as f64))
+            .sum();
+        let click_drop_db = 10.0 * (click_out_sq / click_in_sq.max(1e-18)).max(1e-18).log10();
+        let click_tail_drop_db = 10.0
+            * (click_tail_out_sq / click_tail_in_sq.max(1e-18))
+                .max(1e-18)
+                .log10();
+        assert!(
+            click_drop_db < -3.5 && click_tail_drop_db < -6.0,
+            "MechanicalDeclicker must suppress 1.5ms click (total={:.2} dB, tail={:.2} dB)",
+            click_drop_db,
+            click_tail_drop_db
+        );
+
+        // 3. Click on -70 dBFS faint hiss must NOT be bypassed by low floor
+        for _ in 0..180 {
+            let mut hiss = [0.0_f32; DFN_HOP_SIZE];
+            for (i, s) in hiss.iter_mut().enumerate() {
+                *s = ((i as f32 * 0.7).sin()) * 0.00045;
+            }
+            declicker.process_frame(&mut hiss);
+        }
+        let mut hiss_click = [0.0_f32; DFN_HOP_SIZE];
+        for (i, s) in hiss_click.iter_mut().enumerate() {
+            *s = ((i as f32 * 0.7).sin()) * 0.00045;
+        }
+        for (offset, slot) in hiss_click[120..192].iter_mut().enumerate() {
+            let dt = offset as f32 / DFN_SAMPLE_RATE as f32;
+            *slot += (2.0 * std::f32::consts::PI * 4500.0 * dt).sin() * (-dt * 1500.0).exp() * 0.20;
+        }
+        let hc_in: f64 = hiss_click[144..192]
+            .iter()
+            .map(|&x| (x as f64).powi(2))
+            .sum();
+        declicker.process_frame(&mut hiss_click);
+        let hc_out: f64 = hiss_click[144..192]
+            .iter()
+            .map(|&x| (x as f64).powi(2))
+            .sum();
+        let hc_drop_db = 10.0 * (hc_out / hc_in.max(1e-18)).max(1e-18).log10();
+        assert!(
+            hc_drop_db < -6.0,
+            "Click over -70 dBFS hiss must still be suppressed (got {:.2} dB)",
+            hc_drop_db
+        );
+
+        // 4. 5ms decaying tail click & two discrete clicks in 1 frame must NOT trigger sustained HF bypass
+        for _ in 0..180 {
+            let mut s = silence;
+            declicker.process_frame(&mut s);
+        }
+        let mut two_clicks = [0.0_f32; DFN_HOP_SIZE];
+        for (offset, slot) in two_clicks[60..140].iter_mut().enumerate() {
+            let dt = offset as f32 / DFN_SAMPLE_RATE as f32;
+            *slot = (2.0 * std::f32::consts::PI * 5200.0 * dt).sin() * (-dt * 1100.0).exp() * 0.20;
+        }
+        for (offset, slot) in two_clicks[300..380].iter_mut().enumerate() {
+            let dt = offset as f32 / DFN_SAMPLE_RATE as f32;
+            *slot = (2.0 * std::f32::consts::PI * 5200.0 * dt).sin() * (-dt * 1100.0).exp() * 0.20;
+        }
+        let tc_in: f64 = two_clicks.iter().map(|&x| (x as f64).powi(2)).sum();
+        declicker.process_frame(&mut two_clicks);
+        let tc_out: f64 = two_clicks.iter().map(|&x| (x as f64).powi(2)).sum();
+        let tc_drop_db = 10.0 * (tc_out / tc_in.max(1e-18)).max(1e-18).log10();
+        assert!(
+            tc_drop_db < -3.0,
+            "Discrete 2-click burst in one frame must be suppressed (got {:.2} dB)",
+            tc_drop_db
+        );
+    }
+
+    fn run_sibilant_so_e2e_with(
+        variant: ModelVariant,
+        atten_lim_db: f32,
+        pf_beta: f32,
+        min_db_thresh: f32,
+        vad_thresh_db: f32,
+        s_rms_db: f32,
+    ) -> (usize, f64, f64) {
+        let mut proc = NoiseProcessor::new(
+            variant,
+            atten_lim_db,
+            pf_beta,
+            min_db_thresh,
+            true,
+            vad_thresh_db,
+            true,
+            false,
+            false,
+            true,
+            false,
+            0.0,
+        )
+        .expect("load DFN3");
+
+        let mut raw = [0.0_f32; DFN_HOP_SIZE];
+        let mut enh = [0.0_f32; DFN_HOP_SIZE];
+        let mut out = [0.0_f32; DFN_HOP_SIZE];
+
+        // Warm up with speech then settle into realistic -68 dBFS room noise so VAD gate closes
+        for f in &synth_vowel_o(30, -20.0) {
+            let _ = proc.process_frame_48k(f, None, None, &mut raw, &mut enh, &mut out);
+        }
+        let room_noise = synth_room_noise(80, -68.0, 0x1357_2468);
+        for f in &room_noise {
+            let _ = proc.process_frame_48k(f, None, None, &mut raw, &mut enh, &mut out);
+        }
+
+        // Feed 10 frames (100ms) /s/ followed by 20 frames (200ms) /o/
+        let s_frames = synth_sibilant_s(10, s_rms_db, 0xCAFE_BABE);
+        let o_frames = synth_vowel_o(20, -20.0);
+        let total_latency_frames = (proc.algorithmic_latency_ms() / 10.0).round() as usize;
+
+        let mut all_in = Vec::with_capacity(40);
+        all_in.extend_from_slice(&s_frames);
+        all_in.extend_from_slice(&o_frames);
+        all_in.extend_from_slice(&synth_room_noise(10, -68.0, 0x9999_1111));
+
+        let mut outputs = Vec::with_capacity(all_in.len());
+        let mut vad_flags = Vec::with_capacity(all_in.len());
+        for f in &all_in {
+            let res = proc.process_frame_48k(f, None, None, &mut raw, &mut enh, &mut out);
+            outputs.push(out);
+            vad_flags.push(res.vad_speaking);
+        }
+
+        // Align output window with algorithmic latency (hop + lookahead + pre-roll)
+        let align_offset = total_latency_frames.saturating_sub(1);
+        let mut s_out_sq = 0.0_f64;
+        let mut s_open_frames = 0usize;
+        for idx in 0..s_frames.len() {
+            let out_idx = idx + align_offset;
+            if vad_flags[out_idx] {
+                s_open_frames += 1;
+            }
+            for &y in &outputs[out_idx] {
+                s_out_sq += (y as f64) * (y as f64);
+            }
+        }
+        let s_out_rms_db = 10.0
+            * (s_out_sq / (s_frames.len() * DFN_HOP_SIZE) as f64)
+                .max(1e-18)
+                .log10();
+
+        let mut o_out_sq = 0.0_f64;
+        for idx in 0..6 {
+            let out_idx = s_frames.len() + idx + align_offset;
+            for &y in &outputs[out_idx] {
+                o_out_sq += (y as f64) * (y as f64);
+            }
+        }
+        let o_head_rms_db = 10.0 * (o_out_sq / (6 * DFN_HOP_SIZE) as f64).max(1e-18).log10();
+
+        (s_open_frames, s_out_rms_db, o_head_rms_db)
+    }
+
+    #[test]
+    fn test_word_initial_sibilant_so_preserved_across_models_and_levels() {
+        // Test with real MicProfile::default() parameters (atten=65, pf_beta=0.0, min_db_thresh=-16.0, vad=-5.0)
+        for &variant in &[ModelVariant::Standard, ModelVariant::LowLatency] {
+            for &s_rms_db in &[-34.0_f32, -40.0_f32] {
+                let (open_frames, s_out_db, o_head_db) =
+                    run_sibilant_so_e2e_with(variant, 65.0, 0.0, -16.0, -5.0, s_rms_db);
+                assert!(
+                    open_frames >= 6,
+                    "{:?} ({:.0} dBFS /s/): expected >=6 open frames in /s/ (not just pre-roll tail), got {} (s_out={:.1} dBFS)",
+                    variant, s_rms_db, open_frames, s_out_db
+                );
+                assert!(
+                    s_out_db > (s_rms_db as f64 - 16.0),
+                    "{:?} ({:.0} dBFS /s/): /s/ energy collapsed to {:.1} dBFS",
+                    variant,
+                    s_rms_db,
+                    s_out_db
+                );
+                assert!(
+                    o_head_db > -28.0,
+                    "{:?} ({:.0} dBFS /s/): /o/ onset attenuated to {:.1} dBFS",
+                    variant,
+                    s_rms_db,
+                    o_head_db
+                );
+            }
+        }
+
+        // Also check Natural (24 dB) & Max (100 dB) presets and slider extremes (-15.0 / +2.0)
+        for &(atten, pf_beta, thresh) in &[
+            (24.0_f32, 0.0_f32, -5.0_f32),
+            (100.0, 0.015, -5.0),
+            (65.0, 0.0, -15.0),
+            (65.0, 0.0, 2.0),
+        ] {
+            let (open_frames, s_out_db, _) = run_sibilant_so_e2e_with(
+                ModelVariant::Standard,
+                atten,
+                pf_beta,
+                -16.0,
+                thresh,
+                -34.0,
+            );
+            assert!(
+                open_frames >= 5 && s_out_db > -52.0,
+                "Preset (atten={}, pf={}, thr={}) failed /so/: open={}/10, s_out={:.1}",
+                atten,
+                pf_beta,
+                thresh,
+                open_frames,
+                s_out_db
+            );
+        }
+    }
+
+    #[test]
+    fn test_word_initial_stop_t_and_aspirated_h_preserved() {
+        for &variant in &[ModelVariant::Standard, ModelVariant::LowLatency] {
+            let mut proc = NoiseProcessor::new(
+                variant, 65.0, 0.0, -16.0, true, -5.0, true, false, false, true, false, 0.0,
+            )
+            .expect("load DFN3");
+            let mut raw = [0.0_f32; DFN_HOP_SIZE];
+            let mut enh = [0.0_f32; DFN_HOP_SIZE];
+            let mut out = [0.0_f32; DFN_HOP_SIZE];
+
+            for f in &synth_vowel_o(30, -20.0) {
+                let _ = proc.process_frame_48k(f, None, None, &mut raw, &mut enh, &mut out);
+            }
+            for f in &synth_room_noise(80, -68.0, 0x2468_1357) {
+                let _ = proc.process_frame_48k(f, None, None, &mut raw, &mut enh, &mut out);
+            }
+
+            // 1. `/t/` (15ms plosive burst) + 20ms VOT + 150ms `/o/` vowel
+            let mut t_burst = [0.0_f32; DFN_HOP_SIZE];
+            let mut seed = 0x55AA_33CC_u32;
+            for (i, s) in t_burst.iter_mut().enumerate() {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let rnd = ((seed >> 8) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0;
+                *s = rnd * 0.04 * (-(i as f32) / 240.0).exp();
+            }
+            let vot = synth_room_noise(2, -68.0, 0x1111_2222);
+            let vowel = synth_vowel_o(15, -20.0);
+
+            let mut t_seq = Vec::new();
+            t_seq.push(t_burst);
+            t_seq.extend_from_slice(&vot);
+            t_seq.extend_from_slice(&vowel);
+            t_seq.extend_from_slice(&synth_room_noise(8, -68.0, 0x3333_4444));
+
+            let align_offset =
+                ((proc.algorithmic_latency_ms() / 10.0).round() as usize).saturating_sub(1);
+            let mut t_outputs = Vec::new();
+            for f in &t_seq {
+                let _ = proc.process_frame_48k(f, None, None, &mut raw, &mut enh, &mut out);
+                t_outputs.push(out);
+            }
+            // Strictly exclude vowel[0] (at align_offset + 3) so only `/t/` burst itself is measured
+            let t_burst_peak = t_outputs[align_offset..align_offset + 2]
+                .iter()
+                .flat_map(|f| f.iter())
+                .fold(0.0_f32, |a, &x| a.max(x.abs()));
+            assert!(
+                t_burst_peak > 5e-4,
+                "{:?}: expected /t/ plosive burst rescued by pre-roll, got peak {}",
+                variant,
+                t_burst_peak
+            );
+
+            // Re-settle silence, then test 70ms `/h/` (-38 dBFS) + `/o/`
+            for f in &synth_room_noise(80, -68.0, 0x7777_8888) {
+                let _ = proc.process_frame_48k(f, None, None, &mut raw, &mut enh, &mut out);
+            }
+            let h_frames = synth_aspirated_h(7, -38.0, 0xBEEF_CAFE);
+            let mut h_seq = Vec::new();
+            h_seq.extend_from_slice(&h_frames);
+            h_seq.extend_from_slice(&synth_vowel_o(15, -20.0));
+            h_seq.extend_from_slice(&synth_room_noise(8, -68.0, 0xAAAA_BBBB));
+
+            let mut h_sq = 0.0_f64;
+            for (idx, f) in h_seq.iter().enumerate() {
+                let _ = proc.process_frame_48k(f, None, None, &mut raw, &mut enh, &mut out);
+                if idx >= align_offset && idx < align_offset + h_frames.len() {
+                    for &y in &out {
+                        h_sq += (y as f64) * (y as f64);
+                    }
+                }
+            }
+            let h_rms_db = 10.0
+                * (h_sq / (h_frames.len() * DFN_HOP_SIZE) as f64)
+                    .max(1e-18)
+                    .log10();
+            assert!(
+                h_rms_db > -55.0,
+                "{:?}: expected /h/ aspiration preserved, got {:.1} dBFS",
+                variant,
+                h_rms_db
+            );
+        }
+    }
+
+    #[test]
+    fn test_keyboard_typing_single_and_burst_does_not_open_vad_gate() {
+        for &variant in &[ModelVariant::Standard, ModelVariant::LowLatency] {
+            let mut proc = NoiseProcessor::new(
+                variant, 65.0, 0.0, -16.0, true, -5.0, true, false, false, true, false, 0.0,
+            )
+            .expect("load DFN3");
+            let mut raw = [0.0_f32; DFN_HOP_SIZE];
+            let mut enh = [0.0_f32; DFN_HOP_SIZE];
+            let mut out = [0.0_f32; DFN_HOP_SIZE];
+
+            for f in &synth_vowel_o(30, -20.0) {
+                let _ = proc.process_frame_48k(f, None, None, &mut raw, &mut enh, &mut out);
+            }
+            for f in &synth_room_noise(80, -68.0, 0x4242_4242) {
+                let _ = proc.process_frame_48k(f, None, None, &mut raw, &mut enh, &mut out);
+            }
+
+            // Simulate single keystroke + rapid burst typing (every 70ms = ~14 keys/sec)
+            let mut key_peak = 0.0_f32;
+            for f in 0..80 {
+                let mut buf = [0.0_f32; DFN_HOP_SIZE];
+                let is_key = f == 5 || (f >= 20 && f % 7 == 0);
+                for (i, s) in buf.iter_mut().enumerate() {
+                    if is_key && (80..240).contains(&i) {
+                        let dt = (i - 80) as f32 / DFN_SAMPLE_RATE as f32;
+                        let env = (-dt * 1200.0).exp();
+                        let clack = (2.0 * std::f32::consts::PI * 3200.0 * dt).sin() * 0.55
+                            + (2.0 * std::f32::consts::PI * 5800.0 * dt).sin() * 0.30
+                            + (2.0 * std::f32::consts::PI * 75.0 * dt).sin() * 0.35;
+                        *s = clack * env * 0.14;
+                    } else {
+                        *s = 0.0001;
+                    }
+                }
+                let res = proc.process_frame_48k(&buf, None, None, &mut raw, &mut enh, &mut out);
+                assert!(
+                    !res.vad_speaking,
+                    "{:?}: Keyboard typing at frame {} must NOT open VAD gate",
+                    variant, f
+                );
+                for &y in &out {
+                    key_peak = key_peak.max(y.abs());
+                }
+            }
+            assert!(
+                key_peak < 1e-4,
+                "{:?}: Expected complete gating of keyboard typing, got peak {}",
+                variant,
+                key_peak
+            );
+        }
+    }
+
+    #[test]
+    fn test_vad_disabled_bypass_zero_latency_and_silence_flag() {
+        for &(variant, expected_off_ms) in &[
+            (ModelVariant::Standard, 30.0_f32),
+            (ModelVariant::LowLatency, 10.0_f32),
+        ] {
+            let mut proc = NoiseProcessor::new(
+                variant, 65.0, 0.0, -16.0, false, -5.0, true, false, false, true, false, 0.0,
+            )
+            .expect("load DFN3");
+            assert!(
+                (proc.algorithmic_latency_ms() - expected_off_ms).abs() < 1e-3,
+                "{:?}: VAD OFF latency should be {} ms, got {}",
+                variant,
+                expected_off_ms,
+                proc.algorithmic_latency_ms()
+            );
+
+            let mut raw = [0.0_f32; DFN_HOP_SIZE];
+            let mut enh = [0.0_f32; DFN_HOP_SIZE];
+            let mut out = [0.0_f32; DFN_HOP_SIZE];
+            let zero = [0.0_f32; DFN_HOP_SIZE];
+            for f in 0..50 {
+                let res = proc.process_frame_48k(&zero, None, None, &mut raw, &mut enh, &mut out);
+                assert!(
+                    !res.vad_speaking,
+                    "{:?}: VAD OFF silence frame {} must report vad_speaking=false",
+                    variant, f
+                );
+                assert!(!res.voice_gate_blocked);
+            }
+
+            // Dynamic toggle ON -> OFF during speech must remain clickless and finite
+            proc.set_vad_gate(true, -5.0);
+            assert!(proc.algorithmic_latency_ms() > expected_off_ms);
+            let voice = synth_vowel_o(10, -20.0);
+            for f in &voice {
+                let _ = proc.process_frame_48k(f, None, None, &mut raw, &mut enh, &mut out);
+            }
+            let prev_last = out[DFN_HOP_SIZE - 1];
+            proc.set_vad_gate(false, -5.0);
+            let _ = proc.process_frame_48k(&voice[0], None, None, &mut raw, &mut enh, &mut out);
+            assert!((proc.algorithmic_latency_ms() - expected_off_ms).abs() < 1e-3);
+            let max_step = (out[0] - prev_last).abs();
+            assert!(
+                max_step < 0.35 && out.iter().all(|s| s.is_finite()),
+                "{:?}: VAD toggle caused click step {}",
+                variant,
+                max_step
+            );
+        }
+    }
+
+    #[test]
+    fn test_breath_sigh_steady_fan_and_continuous_so_cycle() {
+        let mut proc = NoiseProcessor::new(
+            ModelVariant::LowLatency,
+            65.0,
+            0.0,
+            -16.0,
+            true,
+            -5.0,
+            true,
+            true, // AGC enabled to verify unvoiced breath does not pump gain
+            false,
+            true,
+            false,
+            0.0,
+        )
+        .expect("load LowLatency");
+        let mut raw = [0.0_f32; DFN_HOP_SIZE];
+        let mut enh = [0.0_f32; DFN_HOP_SIZE];
+        let mut out = [0.0_f32; DFN_HOP_SIZE];
+
+        // 1. Steady fan noise (-42 dBFS broadband) must stay gated
+        for f in &synth_room_noise(60, -42.0, 0x1122_3344) {
+            let _ = proc.process_frame_48k(f, None, None, &mut raw, &mut enh, &mut out);
+        }
+        for f in &synth_room_noise(40, -42.0, 0x5566_7788) {
+            let res = proc.process_frame_48k(f, None, None, &mut raw, &mut enh, &mut out);
+            assert!(
+                !res.vad_speaking,
+                "Steady -42 dBFS fan noise must not open VAD"
+            );
+        }
+
+        // 1b. Even at slider minimum (-15.0 dB), steady -42 dBFS fan noise must NOT open VAD
+        proc.set_vad_gate(true, -15.0);
+        for f in &synth_room_noise(40, -42.0, 0x7777_1111) {
+            let res = proc.process_frame_48k(f, None, None, &mut raw, &mut enh, &mut out);
+            assert!(
+                !res.vad_speaking,
+                "Steady -42 dBFS fan noise must not open VAD even at -15.0 dB threshold"
+            );
+        }
+        proc.set_vad_gate(true, -5.0);
+
+        // Settle quiet room noise (-68 dBFS), then inject sustained 500ms unvoiced sigh (-42 dBFS):
+        // must close mid-sigh (<= ~250ms) and must NOT pump VadAgc gain
+        for f in &synth_room_noise(80, -68.0, 0x9988_7766) {
+            let _ = proc.process_frame_48k(f, None, None, &mut raw, &mut enh, &mut out);
+        }
+        let sigh = synth_sibilant_s(50, -42.0, 0xABCD_1234);
+        let mut sigh_tail_open = 0usize;
+        let mut max_agc_pump_db = 0.0_f32;
+        for (idx, f) in sigh.iter().enumerate() {
+            let res = proc.process_frame_48k(f, None, None, &mut raw, &mut enh, &mut out);
+            max_agc_pump_db = max_agc_pump_db.max(res.agc_gain_db.abs());
+            if idx >= 35 && res.vad_speaking {
+                sigh_tail_open += 1;
+            }
+        }
+        for f in &synth_room_noise(20, -68.0, 0x1234_ABCD) {
+            let res = proc.process_frame_48k(f, None, None, &mut raw, &mut enh, &mut out);
+            max_agc_pump_db = max_agc_pump_db.max(res.agc_gain_db.abs());
+        }
+        assert_eq!(
+            sigh_tail_open, 0,
+            "Sustained 500ms unvoiced sigh must close mid-sigh instead of latching open"
+        );
+        assert!(
+            max_agc_pump_db < 0.05,
+            "Unvoiced breath/sigh must NOT pump VadAgc gain (got {:.3} dB)",
+            max_agc_pump_db
+        );
+
+        // 2. Continuous cycle: speech -> silence -> `/so/` -> silence -> `/so/`
+        let mut proc_cycle = NoiseProcessor::new(
+            ModelVariant::Standard,
+            65.0,
+            0.0,
+            -16.0,
+            true,
+            -5.0,
+            true,
+            false,
+            false,
+            true,
+            false,
+            0.0,
+        )
+        .expect("load Standard");
+        for f in &synth_vowel_o(30, -20.0) {
+            let _ = proc_cycle.process_frame_48k(f, None, None, &mut raw, &mut enh, &mut out);
+        }
+        let align_offset =
+            ((proc_cycle.algorithmic_latency_ms() / 10.0).round() as usize).saturating_sub(1);
+        for cycle in 0..2 {
+            for f in &synth_room_noise(150, -68.0, 0x3141_5926 + cycle) {
+                let _ = proc_cycle.process_frame_48k(f, None, None, &mut raw, &mut enh, &mut out);
+            }
+            let s_frames = synth_sibilant_s(6, -34.0, 0xCAFE_0000 + cycle);
+            let o_frames = synth_vowel_o(30, -20.0);
+            let mut s_open = 0usize;
+            for (idx, f) in s_frames.iter().chain(o_frames.iter()).enumerate() {
+                let res = proc_cycle.process_frame_48k(f, None, None, &mut raw, &mut enh, &mut out);
+                if idx >= align_offset && idx < align_offset + s_frames.len() && res.vad_speaking {
+                    s_open += 1;
+                }
+            }
+            assert!(
+                s_open >= 3,
+                "Cycle {}: expected `/s/` rescued after silence, got {} open frames",
+                cycle,
+                s_open
+            );
+        }
     }
 }

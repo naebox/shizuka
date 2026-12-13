@@ -6,6 +6,22 @@ Release history of key features, improvements, and bug fixes across **Shizuka** 
 
 ---
 
+## [0.9.1] (2026-12-13) — 語頭の子音（さ行・た行・は行など）の途切れ・消音改善 / Improved Word-Initial Unvoiced Consonant Preservation
+
+### 主な変更点
+- **「無音時の自動消音」を有効にした状態で話し始めの子音が消えたり途切れたりする現象を修正**
+  - 前置き（フィラー）なしで「そ」「す」「た」「は」など息や摩擦から始まる言葉を話した際、語頭の子音（「s」「t」「h」など）がマウスクリックや雑音と誤認されて消音され、後続の母音だけが急に聞こえる問題を解消しました。
+  - 話し始めを少しだけ先読みして語頭の子音から自然に通すよう改善し、単発のキーボード打鍵・マウスクリック・スクロール音・空調やファンなどの環境ノイズでは誤って開かない精度を維持しています。
+  - 無音時の自動消音がオフのときは先読み遅延をかけず、これまで通りの低遅延で動作します。
+
+### What's Changed
+- **Fixed Dropped or Clipped Word-Initial Consonants When "Auto-mute on silence" Is Enabled**
+  - Resolved an issue where starting a sentence directly with unvoiced consonants such as `/s/`, `/t/`, or `/h/` (without a voiced filler) could be mistaken for a click or background scrape, muting the initial consonant and letting only the following vowel pop in abruptly.
+  - Added short speech-onset look-back and improved fricative onset detection so word-initial consonants come through cleanly from the very start, while continuing to block keyboard typing, mouse clicks, scroll-wheel ticks, and steady fan noise.
+  - When "Auto-mute on silence" is turned off, the look-back buffer is bypassed with zero extra latency.
+
+---
+
 ## [0.9.0] (2026-12-03) — メイン画面・設定画面の全面デザイン刷新（和紙・墨トーン統一）＆ レイアウト安定化 / Full Main & Settings UI Redesign (Washi & Sumi Aesthetic) & Zero-Shift Layout
 
 ### 主な変更点
